@@ -15,6 +15,8 @@ COLS = ["EURUSD", "GBPUSD", "USDCAD", "AUDUSD", "NZDUSD", "USDCHF", "USDJPY", "U
 YAHOO = "https://query1.finance.yahoo.com/v8/finance/chart/{sym}?interval=1d&range=1mo"
 FX_URL = "https://api.frankfurter.app/{date}?from=USD"
 YMAP = {"USD": "DX-Y.NYB", "XAU": "GC=F", "NQ100": "^NDX", "Oil": "CL=F"}
+VOLCOLS = ["VOL_XAU", "VOL_NQ", "VOL_OIL"]
+VYMAP = {"VOL_XAU": "GC=F", "VOL_NQ": "NQ=F", "VOL_OIL": "CL=F"}
 
 
 def jget(url, tries=3):
@@ -32,14 +34,17 @@ def jget(url, tries=3):
 def closes(sym):
     res = jget(YAHOO.format(sym=urllib.parse.quote(sym)))["chart"]["result"][0]
     q = res["indicators"]["quote"][0]
-    out = {}
+    out, vols = {}, {}
     for i, t in enumerate(res["timestamp"]):
         c = q["close"][i]
         if c is None:
             continue
         d = dt.datetime.fromtimestamp(t, dt.timezone.utc).date()
         out[d] = float(c)
-    return out
+        v = q["volume"][i]
+        if v:
+            vols[d] = int(v)
+    return out, vols
 
 
 def fx_for(day):
@@ -57,8 +62,14 @@ def fx_for(day):
 def main():
     rows = list(csv.reader(open(CSV, encoding="utf-8")))
     header, body = rows[0], rows[1:]
+    for c in VOLCOLS:
+        if c not in header:
+            header.append(c)
+    body = [r + [""] * (len(header) - len(r)) for r in body]
     last_date = dt.date.fromisoformat(body[-1][0])
-    px = {k: closes(s) for k, s in YMAP.items()}
+    series = {s: closes(s) for s in set(list(YMAP.values()) + list(VYMAP.values()))}
+    px = {k: series[s][0] for k, s in YMAP.items()}
+    vx = {k: series[s][1] for k, s in VYMAP.items()}
     g = px["XAU"]
     added = 0
     for day in sorted(g):
@@ -77,6 +88,7 @@ def main():
         row = [day.isoformat(), fx["EURUSD"], fx["GBPUSD"], fx["USDCAD"], fx["AUDUSD"],
                fx["NZDUSD"], fx["USDCHF"], fx["USDJPY"], round(px["USD"][day], 2),
                round(px["XAU"][day], 2), round(px["NQ100"][day], 4), round(px["Oil"][day], 2)]
+        row += [vx[c].get(day, "") for c in VOLCOLS]
         body.append(row)
         added += 1
         print("append", row)

@@ -56,7 +56,7 @@ def load_csv():
     rows = []
     with open(CSV, encoding="utf-8") as f:
         for r in csv.DictReader(f):
-            rows.append({k: (v if k == "date" else float(v)) for k, v in r.items()})
+            rows.append({k: (v if k == "date" or v == "" else float(v)) for k, v in r.items()})
     return rows
 
 
@@ -75,6 +75,41 @@ def corr(xs, ys):
 def rets(vals, n):
     r = [vals[i] / vals[i - 1] - 1 for i in range(1, len(vals))]
     return r[-n:]
+
+
+def flow_stats(w, rows):
+    """Weekly OI/NC from CFTC rows + daily volume ratio -> new-money flags."""
+    vcols = {"XAU": "VOL_XAU", "NQ100": "VOL_NQ"}
+    out = []
+    for sym in ("XAU", "NQ100"):
+        ws = w[sym]
+        p2, p3 = ws["J2"].value, ws["J3"].value
+        oi2, oi3 = ws["C2"].value, ws["C3"].value
+        nc2 = (ws["D2"].value or 0) - (ws["E2"].value or 0)
+        nc3 = (ws["D3"].value or 0) - (ws["E3"].value or 0)
+        vols = [r.get(vcols[sym]) for r in rows if r.get(vcols[sym])]
+        ratio = None
+        if len(vols) >= 6:
+            base = vols[-21:-1]
+            ratio = vols[-1] / (sum(base) / len(base)) if sum(base) else None
+        up = p2 is not None and p3 not in (None, 0) and p2 > p3
+        oi_up = oi2 is not None and oi3 is not None and oi2 > oi3
+        if up and oi_up:
+            flag, cls, why = "เงินใหม่เข้า", "up", "OI เพิ่ม + ราคาขึ้น — เงินใหม่หนุน"
+        elif up:
+            flag, cls, why = "Short covering", "warn", "ราคาขึ้นแต่ OI ลด — ปิด short ไม่ใช่เงินใหม่"
+        elif oi_up:
+            flag, cls, why = "เงินใหม่ short", "down", "ราคาลง + OI เพิ่ม — เงินใหม่ฝั่ง short"
+        else:
+            flag, cls, why = "Long liquidation", "neutral", "ราคาลง + OI ลด — แค่ขายทำกำไร"
+        out.append(dict(
+            sym=sym, flag=flag, cls=cls, why=why,
+            d_oi=(oi2 - oi3) if (oi2 is not None and oi3 is not None) else None,
+            d_oi_pct=((oi2 / oi3 - 1) * 100) if (oi2 and oi3) else None,
+            d_nc=nc2 - nc3, chg=((p2 / p3 - 1) * 100) if (p2 and p3) else None,
+            ratio=ratio,
+        ))
+    return out
 
 
 def load():
@@ -160,6 +195,7 @@ def load():
                 else "แยกทาง/อ่อน — อย่าใช้ NQ เป็นตัวยืนยัน เทรดตาม COT+EW")
         d["corr_summary"] = f"สรุป: {head} · เส้นฐาน 46W = {v46:.2f} · Δ20D−46W = {v20 - v46:+.2f}"
     d["corr_th"] = th
+    d["flow"] = flow_stats(w, rows)
 
     plans = {}
     for name, key in (("XAU_Plan", "xau"), ("NQ_Plan", "nq")):
@@ -318,6 +354,14 @@ def build(d):
         <figcaption>{esc(c['cap'])} · ปิด {esc(c['meta']['last_date'])}</figcaption></figure>"""
         for c in d["charts"])
 
+    flow = "".join(
+        f"""<tr><td><b>{esc(f['sym'])}</b></td><td>{chip(f['flag'], f['cls'])}</td>
+        <td class="mono">{num(f['d_oi'], 0, True)} <span class="muted small">({pct(f['d_oi_pct'], 2)})</span></td>
+        <td class="mono">{pct(f['chg'], 2)}</td>
+        <td class="mono">{f"{f['ratio']:.2f}x" if f['ratio'] is not None else "—"}</td>
+        <td class="muted">{esc(f['why'])}</td></tr>"""
+        for f in d["flow"])
+
     qa_ok = "PASS" in str(d["qa"])
     qa_chip = chip(d["qa"], "up" if qa_ok else "warn")
     ts = d["qa_ts"]
@@ -345,7 +389,7 @@ def build(d):
 </header>
 
 <nav class="nav">
-  <a href="#plans">แผน XAU/NQ</a><a href="#assets">11 ทรัพย์สิน</a><a href="#board">กระดานคู่</a>
+  <a href="#plans">แผน XAU/NQ</a><a href="#assets">11 ทรัพย์สิน</a><a href="#flow">Flow</a><a href="#board">กระดานคู่</a>
   <a href="#fund">กองทุน 5</a><a href="#ia">IA เต็มตาราง</a><a href="#corr">Corr</a><a href="#charts">กราฟ EW</a>
 </nav>
 
@@ -359,6 +403,14 @@ def build(d):
 <section id="assets">
   <h2 class="sec">Positioning 11 ทรัพย์สิน</h2>
   <div class="cards">{cards}</div>
+</section>
+
+<section id="flow">
+  <h2 class="sec">Flow proxy — เงินเข้า/ออก ทอง & NQ (ฟรี)</h2>
+  <div class="scroll"><table class="tbl flow">
+    <thead><tr><th>สินทรัพย์</th><th>Flow สัปดาห์</th><th>ΔOI (สัปดาห์)</th><th>ราคา 1W</th><th>Volume / เฉลี่ย 20D</th><th>อ่านว่า</th></tr></thead>
+    <tbody>{flow}</tbody></table></div>
+  <p class="muted small">OI + Net NC = รายสัปดาห์ (CFTC วันอังคาร ออกศุกร์) · Volume = รายวัน (Yahoo) · ไม่ใช่ realtime — บอกได้ว่า "เงินใหม่เข้า" หรือแค่ปิดสถานะ หลังตลาดปิดแล้ว</p>
 </section>
 
 <section id="board">
@@ -471,6 +523,8 @@ section{margin:0 0 calc(26px*var(--site-space,1))}
 .tbl tr:last-child td{border-bottom:none}
 .tbl.tbl tbody tr:hover{background:#101821}
 .tbl.ia{min-width:1080px}
+.tbl.flow{min-width:680px}
+.tbl.flow td:last-child{min-width:210px}
 .mono{font-family:ui-monospace,"Cascadia Mono",Consolas,monospace;font-variant-numeric:tabular-nums;white-space:nowrap}
 .up-row td:first-child{box-shadow:inset 3px 0 0 var(--up)}
 .down-row td:first-child{box-shadow:inset 3px 0 0 var(--down)}
