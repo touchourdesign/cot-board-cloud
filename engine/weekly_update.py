@@ -57,9 +57,10 @@ def soc(base, where, limit=60):
     return jget(f"{base}?{q}")
 
 
-def fetch_cftc():
-    rows = jget(f"{LEGACY}?{urllib.parse.urlencode({'$select': 'report_date_as_yyyy_mm_dd', '$order': 'report_date_as_yyyy_mm_dd DESC', '$limit': '1'})}")
-    rd = rows[0]["report_date_as_yyyy_mm_dd"][:10]
+def fetch_cftc(rd=None):
+    if rd is None:
+        rows = jget(f"{LEGACY}?{urllib.parse.urlencode({'$select': 'report_date_as_yyyy_mm_dd', '$order': 'report_date_as_yyyy_mm_dd DESC', '$limit': '1'})}")
+        rd = rows[0]["report_date_as_yyyy_mm_dd"][:10]
     out = {"report_date": rd, "legacy": {}, "extra": {}}
     codes = ",".join(f"'{m['legacy']}'" for m in MARKETS)
     for x in soc(LEGACY, f"report_date_as_yyyy_mm_dd='{rd}T00:00:00.000' AND cftc_contract_market_code IN({codes})"):
@@ -74,6 +75,16 @@ def fetch_cftc():
     if missing:
         raise RuntimeError("CFTC incomplete: " + ", ".join(missing))
     return out
+
+
+def report_dates_after(cur):
+    q = urllib.parse.urlencode({
+        "$select": "distinct report_date_as_yyyy_mm_dd",
+        "$where": f"report_date_as_yyyy_mm_dd>'{cur.isoformat()}T00:00:00.000'",
+        "$order": "report_date_as_yyyy_mm_dd ASC",
+        "$limit": "12",
+    })
+    return sorted({r["report_date_as_yyyy_mm_dd"][:10] for r in jget(f"{LEGACY}?{q}")})
 
 
 def weekly_close(sym, day):
@@ -199,17 +210,18 @@ def main():
     wb = openpyxl.load_workbook(path)  # formulas preserved
     try:
         cur = latest_wb_date(wb)
-        cftc = fetch_cftc()
-        rd = dt.datetime.strptime(cftc["report_date"], "%Y-%m-%d").date()
-        if cur and rd <= cur:
-            print(f"uptodate: workbook {cur} >= report {rd}")
-            return
         with open(DAILY_CSV, encoding="utf-8") as f:
             csvrows = {r["date"]: r for r in csv.DictReader(f)}
-        rd, rows = build_rows(cftc, csvrows)
-        apply_week(wb, rd, rows)
+        pending = report_dates_after(cur) if cur else []
+        if not pending:
+            print(f"uptodate: no report after {cur}")
+            return
+        for rd_s in pending:
+            rd = dt.datetime.strptime(rd_s, "%Y-%m-%d").date()
+            rd, rows = build_rows(fetch_cftc(rd_s), csvrows)
+            apply_week(wb, rd, rows)
+            print(f"applied report {rd}")
         wb.save(path)
-        print(f"applied report {rd} (prev {cur})")
     finally:
         wb.close()
 
