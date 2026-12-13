@@ -92,6 +92,14 @@ def flow_stats(w, rows):
         if len(vols) >= 6:
             base = vols[-21:-1]
             ratio = vols[-1] / (sum(base) / len(base)) if sum(base) else None
+        if ratio is None:
+            vlbl, vcls = "—", "neutral"
+        elif ratio >= 1.2:
+            vlbl, vcls = "หนุน", "up"
+        elif ratio <= 0.8:
+            vlbl, vcls = "เบา", "warn"
+        else:
+            vlbl, vcls = "ปกติ", "neutral"
         up = p2 is not None and p3 not in (None, 0) and p2 > p3
         oi_up = oi2 is not None and oi3 is not None and oi2 > oi3
         if up and oi_up:
@@ -107,7 +115,7 @@ def flow_stats(w, rows):
             d_oi=(oi2 - oi3) if (oi2 is not None and oi3 is not None) else None,
             d_oi_pct=((oi2 / oi3 - 1) * 100) if (oi2 and oi3) else None,
             d_nc=nc2 - nc3, chg=((p2 / p3 - 1) * 100) if (p2 and p3) else None,
-            ratio=ratio,
+            ratio=ratio, vlbl=vlbl, vcls=vcls,
         ))
     return out
 
@@ -358,7 +366,7 @@ def build(d):
         f"""<tr><td><b>{esc(f['sym'])}</b></td><td>{chip(f['flag'], f['cls'])}</td>
         <td class="mono">{num(f['d_oi'], 0, True)} <span class="muted small">({pct(f['d_oi_pct'], 2)})</span></td>
         <td class="mono">{pct(f['chg'], 2)}</td>
-        <td class="mono">{f"{f['ratio']:.2f}x" if f['ratio'] is not None else "—"}</td>
+        <td class="mono">{f"{f['ratio']:.2f}x" if f['ratio'] is not None else "—"} {chip(f['vlbl'], f['vcls'])}</td>
         <td class="muted">{esc(f['why'])}</td></tr>"""
         for f in d["flow"])
 
@@ -410,7 +418,12 @@ def build(d):
   <div class="scroll"><table class="tbl flow">
     <thead><tr><th>สินทรัพย์</th><th>Flow สัปดาห์</th><th>ΔOI (สัปดาห์)</th><th>ราคา 1W</th><th>Volume / เฉลี่ย 20D</th><th>อ่านว่า</th></tr></thead>
     <tbody>{flow}</tbody></table></div>
-  <p class="muted small">OI + Net NC = รายสัปดาห์ (CFTC วันอังคาร ออกศุกร์) · Volume = รายวัน (Yahoo) · ไม่ใช่ realtime — บอกได้ว่า "เงินใหม่เข้า" หรือแค่ปิดสถานะ หลังตลาดปิดแล้ว</p>
+  <div class="panel" style="margin-top:10px">
+    <p class="small" style="margin:0 0 6px"><b>วิธีอ่าน Volume</b> — ratio = volume วันล่าสุด ÷ เฉลี่ย 20 วัน:
+    <b>≥ 1.2x = หนุน</b> (นับว่ายืนยันแรง) · 0.8–1.2x = ปกติ · <b>&lt; 0.8x = เบา</b> (การขึ้น/ลงยังไม่น่าเชื่อถือ)</p>
+    <p class="small muted" style="margin:0 0 6px"><b>ธงเงินflow</b> — ราคา↑+OI↑ = เงินใหม่เข้า · ราคา↑+OI↓ = short covering · ราคา↓+OI↑ = เงินใหม่ short · ราคา↓+OI↓ = long liquidation</p>
+    <p class="small muted" style="margin:0">OI/Net NC = รายสัปดาห์ (CFTC วันอังคาร ออกศุกร์) · Volume = รายวัน (Yahoo) · ไม่ใช่ realtime — บอกสถานะ "หลังตลาดปิด" เท่านั้น</p>
+  </div>
 </section>
 
 <section id="board">
