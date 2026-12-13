@@ -46,10 +46,6 @@ jobs:
           git diff --cached --quiet || git commit -m "data: daily close $(date -u +%F)"
           git push
 
-      - uses: actions/configure-pages@v5
-        with:
-          enablement: true
-
       - uses: actions/upload-pages-artifact@v3
         with:
           path: public
