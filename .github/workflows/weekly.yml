@@ -1,8 +1,6 @@
 name: weekly-cot
 
 on:
-  push:
-    branches: [main]
   schedule:
     - cron: "0 1 * * 6"   # Saturday 08:00 Thai time (CFTC publishes Friday evening US)
   workflow_dispatch:
