@@ -77,17 +77,20 @@ def rets(vals, n):
     return r[-n:]
 
 
+FLOW_CFG = [("XAU", "J", "VOL_XAU"), ("NQ100", "J", "VOL_NQ"),
+            ("EUR", "K", "VOL_EUR"), ("Oil", "J", "VOL_OIL")]
+
+
 def flow_stats(w, rows):
     """Weekly OI/NC from CFTC rows + daily volume ratio -> new-money flags."""
-    vcols = {"XAU": "VOL_XAU", "NQ100": "VOL_NQ"}
     out = []
-    for sym in ("XAU", "NQ100"):
+    for sym, pcell, vcol in FLOW_CFG:
         ws = w[sym]
-        p2, p3 = ws["J2"].value, ws["J3"].value
+        p2, p3 = ws[f"{pcell}2"].value, ws[f"{pcell}3"].value
         oi2, oi3 = ws["C2"].value, ws["C3"].value
         nc2 = (ws["D2"].value or 0) - (ws["E2"].value or 0)
         nc3 = (ws["D3"].value or 0) - (ws["E3"].value or 0)
-        vols = [r.get(vcols[sym]) for r in rows if r.get(vcols[sym])]
+        vols = [r.get(vcol) for r in rows if r.get(vcol)]
         ratio = None
         if len(vols) >= 6:
             base = vols[-21:-1]
@@ -414,7 +417,7 @@ def build(d):
 </section>
 
 <section id="flow">
-  <h2 class="sec">Flow proxy — เงินเข้า/ออก ทอง & NQ (ฟรี)</h2>
+  <h2 class="sec">Flow proxy — เงินเข้า/ออก 4 สินทรัพย์ (ฟรี)</h2>
   <div class="scroll"><table class="tbl flow">
     <thead><tr><th>สินทรัพย์</th><th>Flow สัปดาห์</th><th>ΔOI (สัปดาห์)</th><th>ราคา 1W</th><th>Volume / เฉลี่ย 20D</th><th>อ่านว่า</th></tr></thead>
     <tbody>{flow}</tbody></table></div>
@@ -422,7 +425,7 @@ def build(d):
     <p class="small" style="margin:0 0 6px"><b>วิธีอ่าน Volume</b> — ratio = volume วันล่าสุด ÷ เฉลี่ย 20 วัน:
     <b>≥ 1.2x = หนุน</b> (นับว่ายืนยันแรง) · 0.8–1.2x = ปกติ · <b>&lt; 0.8x = เบา</b> (การขึ้น/ลงยังไม่น่าเชื่อถือ)</p>
     <p class="small muted" style="margin:0 0 6px"><b>ธงเงินflow</b> — ราคา↑+OI↑ = เงินใหม่เข้า · ราคา↑+OI↓ = short covering · ราคา↓+OI↑ = เงินใหม่ short · ราคา↓+OI↓ = long liquidation</p>
-    <p class="small muted" style="margin:0">OI/Net NC = รายสัปดาห์ (CFTC วันอังคาร ออกศุกร์) · Volume = รายวัน (Yahoo) · ไม่ใช่ realtime — บอกสถานะ "หลังตลาดปิด" เท่านั้น</p>
+    <p class="small muted" style="margin:0">OI/Net NC = รายสัปดาห์ (CFTC วันอังคาร ออกศุกร์) · Volume = รายวัน (Yahoo; EUR ใช้ Euro FX futures 6E) · ไม่ใช่ realtime — บอกสถานะ "หลังตลาดปิด" เท่านั้น</p>
   </div>
 </section>
 
