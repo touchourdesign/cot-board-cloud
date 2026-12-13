@@ -1,0 +1,504 @@
+# -*- coding: utf-8 -*-
+"""Build static COT board site (public/index.html + charts) from repo data."""
+import csv
+import html
+import sys
+import datetime
+from pathlib import Path
+
+import openpyxl
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+DIST = ROOT / "public"
+CHARTS = DIST / "charts"
+WB = ROOT / "data" / "COT_DATA.xlsx"
+CSV = ROOT / "data" / "daily_close.csv"
+TH_MON = ["", "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."]
+
+THAI = {"USD": "ดอลลาร์", "EUR": "ยูโร", "GBP": "ปอนด์", "CAD": "แคนาดา", "AUD": "ออสซี่",
+        "NZD": "นิวซีแลนด์", "CHF": "ฟรังค์", "JPY": "เยน", "XAU": "ทองคำ", "NQ100": "แนสแดก", "Oil": "น้ำมัน"}
+PRICE_MAP = {"USD": ("DXY", "USD"), "EUR": ("EURUSD", "EURUSD"), "GBP": ("GBPUSD", "GBPUSD"),
+             "CAD": ("USDCAD", "USDCAD"), "AUD": ("AUDUSD", "AUDUSD"), "NZD": ("NZDUSD", "NZDUSD"),
+             "CHF": ("USDCHF", "USDCHF"), "JPY": ("USDJPY", "USDJPY"),
+             "XAU": ("GC=F", "XAU"), "NQ100": ("^NDX", "NQ100"), "Oil": ("CL=F", "Oil")}
+
+
+def th_date(d):
+    return f"{d.day} {TH_MON[d.month]} {d.year + 543}"
+
+
+def esc(v):
+    return html.escape(str(v)) if v is not None else ""
+
+
+def num(v, dec=0, sign=False):
+    if v is None or isinstance(v, str):
+        try:
+            v = float(v)
+        except Exception:
+            return "—"
+    s = f"{v:,.{dec}f}"
+    if sign and v > 0:
+        s = "+" + s
+    return s
+
+
+def pct(v, dec=1, sign=True):
+    try:
+        v = float(v)
+    except Exception:
+        return "—"
+    return (f"{v:+.{dec}f}%" if sign else f"{v:.{dec}f}%")
+
+
+def load_csv():
+    rows = []
+    with open(CSV, encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            rows.append({k: (v if k == "date" else float(v)) for k, v in r.items()})
+    return rows
+
+
+def corr(xs, ys):
+    n = len(xs)
+    if n < 3:
+        return None
+    mx, my = sum(xs) / n, sum(ys) / n
+    sx = sum((x - mx) ** 2 for x in xs) ** 0.5
+    sy = sum((y - my) ** 2 for y in ys) ** 0.5
+    if sx == 0 or sy == 0:
+        return None
+    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / (sx * sy)
+
+
+def rets(vals, n):
+    r = [vals[i] / vals[i - 1] - 1 for i in range(1, len(vals))]
+    return r[-n:]
+
+
+def load():
+    w = openpyxl.load_workbook(WB, data_only=True)
+
+    qa = w["QA_Validation"]
+    d = {}
+    d["qa"] = (qa["B3"].value or "").strip()
+    ts = qa["B4"].value
+    d["qa_ts"] = ts
+
+    rows = load_csv()
+    latest = datetime.date.fromisoformat(rows[-1]["date"])
+    d["daily_latest"] = th_date(latest)
+    d["prices"] = {}
+    for sym, (label, col) in PRICE_MAP.items():
+        p2, p3 = rows[-1][col], rows[-2][col]
+        chg = (p2 / p3 - 1) * 100 if p2 and p3 else None
+        d["prices"][sym] = dict(code=label, price=p2, chg=chg)
+
+    xau_d = w["XAU"]["B2"].value
+    d["cot_week"] = f"{xau_d.day} {TH_MON[xau_d.month]} {xau_d.year}" if isinstance(xau_d, datetime.datetime) else ""
+
+    dash = w["Dashboard"]
+    d["anchor"] = dash["B3"].value
+    d["cutoff"] = dash["D3"].value
+    d["guard"] = dash["B18"].value
+    d["board"] = []
+    for r in range(7, 17):
+        row = [dash.cell(r, c).value for c in range(1, 10)]
+        if row[1]:
+            d["board"].append(dict(rank=row[0], pair=row[1], verdict=row[2], side=row[3],
+                                   flow=row[4], bias=row[5], corr=row[6], status=row[7], reason=row[8]))
+    d["fund"] = []
+    for r in range(33, 38):
+        row = [dash.cell(r, c).value for c in range(1, 7)]
+        if row[0]:
+            d["fund"].append(dict(name=row[0], index=row[1], z=row[2], commz=row[3],
+                                  status=row[4], advice=row[5]))
+
+    ia = w["Institutional_Analytics"]
+    d["cards"] = []
+    for r in range(5, 16):
+        row = [ia.cell(r, c).value for c in range(1, 13)]
+        if not row[0]:
+            continue
+        d["cards"].append(dict(sym=row[0], net=row[2], index=row[3], z=row[4], pctl=row[5],
+                               commz=row[6], d4w=row[7], d13w=row[8], mom=row[9],
+                               status=row[10], meaning=row[11]))
+
+    cor = w["Correlation"]
+    th = (cor["B182"].value, cor["D182"].value, cor["F182"].value)
+
+    def verdict(v):
+        if v is None:
+            return "—"
+        if abs(v) >= th[0]:
+            return "ตามกันชัด" if v > 0 else "สวนทางชัด"
+        return "ปานกลาง" if abs(v) >= th[1] else "แยกทาง"
+
+    xs = [r["XAU"] for r in rows]
+    ns = [r["NQ100"] for r in rows]
+    wb_val = {184: cor["B184"].value, 185: cor["B185"].value,
+              190: cor["B190"].value, 191: cor["B191"].value}
+    daily = {"Price 20D (daily)": 20, "Price 60D (daily)": 60,
+             "Price 120D (daily)": 120, "Price 250D (daily)": 250}
+    d["corr"] = []
+    for r in range(184, 192):
+        label = cor.cell(r, 1).value
+        src = cor.cell(r, 3).value
+        if label in daily:
+            v = corr(rets(xs, daily[label]), rets(ns, daily[label]))
+        else:
+            v = wb_val.get(r)
+        d["corr"].append(dict(label=label, value=v, src=src, verdict=verdict(v)))
+    v20 = d["corr"][2]["value"]
+    v46 = d["corr"][0]["value"]
+    if v20 is None or v46 is None:
+        d["corr_summary"] = "สรุป: รอข้อมูล"
+    else:
+        head = ("ไปด้วยกัน — ใช้ NQ ยืนยันจังหวะทองได้" if abs(v20) >= th[0] and v20 > 0
+                else "สวนทางชัด — ใช้เป็นตัวกรองกลับทาง" if abs(v20) >= th[0]
+                else "แยกทาง/อ่อน — อย่าใช้ NQ เป็นตัวยืนยัน เทรดตาม COT+EW")
+        d["corr_summary"] = f"สรุป: {head} · เส้นฐาน 46W = {v46:.2f} · Δ20D−46W = {v20 - v46:+.2f}"
+    d["corr_th"] = th
+
+    plans = {}
+    for name, key in (("XAU_Plan", "xau"), ("NQ_Plan", "nq")):
+        ws = w[name]
+        p = dict(title=ws["A1"].value, lead=ws["A2"].value, rows=[], alerts=[])
+        for r in range(6, 13):
+            p["rows"].append([ws.cell(r, c).value for c in range(1, 5)])
+        p["scen"] = []
+        for r in range(31, 34):
+            row = [ws.cell(r, c).value for c in range(1, 6)]
+            if row[0]:
+                p["scen"].append(dict(name=row[0], bias=row[1], trigger=row[2],
+                                      invalid=row[3], target=row[4]))
+        for r in range(37, 48):
+            row = [ws.cell(r, c).value for c in range(1, 4)]
+            if row[0] is not None:
+                p["alerts"].append(dict(price=row[0], kind=row[1], note=row[2]))
+        plans[key] = p
+    d["plans"] = plans
+    w.close()
+    return d
+
+
+def render_charts():
+    sys.path.insert(0, str(HERE))
+    import ew_chart
+    jobs = [("GC", "W1", "GC_W1.png", "ทองคำ GC — W1"),
+            ("GC", "D1", "GC_D1.png", "ทองคำ GC — D1"),
+            ("GC", "H1", "GC_H1.png", "ทองคำ GC — H1"),
+            ("NQ", "D1", "NQ_D1.png", "Nasdaq NQ — D1")]
+    out = []
+    CHARTS.mkdir(parents=True, exist_ok=True)
+    for sym, tf, fname, cap in jobs:
+        try:
+            res = ew_chart.render(sym, tf, CHARTS / fname)
+            out.append(dict(file=f"charts/{fname}", cap=cap, meta=res))
+            print("chart ok", fname, res["last"], res["last_date"])
+        except Exception as e:
+            print("chart fail", fname, e)
+    return out
+
+
+def chip(text, cls):
+    return f'<span class="chip {cls}">{esc(text)}</span>'
+
+
+def verdict_cls(v):
+    v = str(v or "")
+    if "TRADE LONG" in v or "LONG (flow)" in v:
+        return "up"
+    if "TRADE SHORT" in v or "SHORT (flow)" in v:
+        return "down"
+    if "AVOID" in v:
+        return "warn"
+    return "neutral"
+
+
+def status_cls(s):
+    s = str(s or "")
+    if "ฝั่งซื้อ" in s:
+        return "up"
+    if "ฝั่งขาย" in s:
+        return "down"
+    return "neutral"
+
+
+def card_html(c, price):
+    sym = c["sym"]
+    p = price.get(sym, {})
+    chg = p.get("chg")
+    chg_cls = "up" if (chg or 0) > 0 else ("down" if (chg or 0) < 0 else "neutral")
+    idx = c["index"] or 0
+    return f"""
+    <article class="card">
+      <div class="card-top"><div><div class="sym">{esc(sym)}</div><div class="sub">{esc(THAI.get(sym, sym))}</div></div>
+        {chip(c["status"], status_cls(c["status"]))}</div>
+      <div class="price">{num(p.get("price"), 2 if sym in ("USD", "XAU", "NQ100", "Oil", "JPY") else 4)} <span class="code">{esc(p.get("code", ""))}</span></div>
+      <div class="chg {chg_cls}">{pct(chg, 2)} <span class="muted">vs ปิดก่อน</span></div>
+      <div class="meter"><div class="meter-label"><span>COT Index 46W</span><b>{num(idx, 0)}</b></div>
+        <div class="meter-bar"><i style="width:{max(2, min(100, idx)):.1f}%"></i></div></div>
+      <dl class="kv">
+        <div><dt>Net NC</dt><dd>{num(c["net"], 0, True)}</dd></div>
+        <div><dt>Z 46W</dt><dd>{num(c["z"], 2, True)}</dd></div>
+        <div><dt>Δ4W</dt><dd>{num(c["d4w"], 0, True)}</dd></div>
+        <div><dt>Mom 3W</dt><dd>{pct(c["mom"], 1)}</dd></div>
+      </dl>
+    </article>"""
+
+
+def plan_html(p, key):
+    scen = "".join(
+        f"""<tr><td><b>{esc(s["name"])}</b></td><td>{chip(s["bias"], verdict_cls(s["bias"]))}</td>
+        <td>{esc(s["trigger"])}</td><td>{esc(s["invalid"])}</td><td>{esc(s["target"])}</td></tr>"""
+        for s in p["scen"])
+    alerts = "".join(
+        f"<tr><td class='mono'>{num(a['price'], 3) if isinstance(a['price'], (int, float)) else esc(a['price'])}"
+        f"</td><td>{esc(a['kind'])}</td><td>{esc(a['note'])}</td></tr>"
+        for a in p["alerts"])
+    rows = "".join(
+        f"<tr><td>{esc(r[0])}</td><td class='mono'>{esc(r[1])}</td><td class='mono'>{esc(r[2])}</td><td class='muted'>{esc(r[3])}</td></tr>"
+        for r in p["rows"] if r and r[0] and r[0] not in ("รายการ",))
+    lead = esc(p["lead"])
+    return f"""
+    <article class="panel plan">
+      <h2>{esc(p["title"])}</h2>
+      <p class="lead">{lead}</p>
+      <h3>Scenario + Trigger</h3>
+      <div class="scroll"><table class="tbl scen">
+        <thead><tr><th>Scenario</th><th>Bias</th><th>Trigger (ยืนยัน)</th><th>Invalidation</th><th>Target / หมายเหตุ</th></tr></thead>
+        <tbody>{scen}</tbody></table></div>
+      <details><summary>Alert levels (บน → ล่าง)</summary>
+        <div class="scroll"><table class="tbl"><thead><tr><th>ราคา</th><th>ประเภท</th><th>ความหมาย</th></tr></thead>
+        <tbody>{alerts}</tbody></table></div></details>
+      <details><summary>COT snapshot ของแผน</summary>
+        <div class="scroll"><table class="tbl"><thead><tr><th>รายการ</th><th>ค่า</th><th>Δ สัปดาห์</th><th>อ่านว่า</th></tr></thead>
+        <tbody>{rows}</tbody></table></div></details>
+    </article>"""
+
+
+def build(d):
+    cards = "".join(card_html(c, d["prices"]) for c in d["cards"])
+
+    board = "".join(
+        f"""<tr class="{verdict_cls(b['verdict'])}-row">
+        <td class="mono">{esc(b['rank'])}</td><td><b>{esc(b['pair'])}</b></td>
+        <td>{chip(b['verdict'], verdict_cls(b['verdict']))}</td><td>{esc(b['side'])}</td>
+        <td class="mono">{num(b['flow'], 0, True)}</td><td class="mono">{num(b['bias'], 3, True)}</td>
+        <td class="mono">{num(abs(float(b['corr'])), 2) if b['corr'] is not None else "—"}</td>
+        <td>{esc(b['status'])}</td><td class="muted">{esc(b['reason'])}</td></tr>"""
+        for b in d["board"])
+
+    fund = "".join(
+        f"""<tr><td><b>{esc(f['name'])}</b></td><td class="mono">{num(f['index'], 0)}</td>
+        <td class="mono">{num(f['z'], 2, True)}</td><td class="mono">{num(f['commz'], 2, True)}</td>
+        <td>{esc(f['status'])}</td><td class="muted">{esc(f['advice'])}</td></tr>"""
+        for f in d["fund"])
+
+    ia = "".join(
+        f"""<tr><td><b>{esc(c['sym'])}</b></td><td class="mono">{num(c['net'], 0, True)}</td>
+        <td class="mono">{num(c['index'], 0)}</td><td class="mono">{num(c['z'], 2, True)}</td>
+        <td class="mono">{num(c['pctl'], 0)}</td><td class="mono">{num(c['commz'], 2, True)}</td>
+        <td class="mono">{num(c['d4w'], 0, True)}</td><td class="mono">{num(c['d13w'], 0, True)}</td>
+        <td class="mono">{pct(c['mom'], 1)}</td><td>{esc(c['status'])}</td><td class="muted small">{esc(c['meaning'])}</td></tr>"""
+        for c in d["cards"])
+
+    corr = "".join(
+        f"""<div class="corr-row"><div class="corr-name">{esc(r['label'])}<span class="muted"> · {esc(r['src'])}</span></div>
+        <div class="corr-bar"><i class="{'up' if (r['value'] or 0) > 0 else 'down'}" style="width:{min(100, abs(float(r['value'] or 0)) * 100):.1f}%"></i></div>
+        <div class="corr-val mono">{num(r['value'], 3, True)}</div>
+        <div>{chip(r['verdict'], 'up' if r['verdict'] == 'ตามกันชัด' else ('warn' if r['verdict'] == 'ปานกลาง' else 'neutral'))}</div></div>"""
+        for r in d["corr"])
+
+    charts = "".join(
+        f"""<figure class="chart"><a href="{c['file']}" target="_blank" rel="noopener">
+        <img src="{c['file']}" alt="{esc(c['cap'])}" loading="lazy"></a>
+        <figcaption>{esc(c['cap'])} · ปิด {esc(c['meta']['last_date'])}</figcaption></figure>"""
+        for c in d["charts"])
+
+    qa_ok = "PASS" in str(d["qa"])
+    qa_chip = chip(d["qa"], "up" if qa_ok else "warn")
+    ts = d["qa_ts"]
+    ts_txt = ts.strftime("%d/%m/%Y %H:%M") if isinstance(ts, datetime.datetime) else esc(ts)
+    th_now = datetime.datetime.now()
+    b_th = d["corr_th"]
+
+    page = f"""<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b1016">
+<title>COT AI Board — กระดานเทรด</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="wrap">
+<header class="top">
+  <div>
+    <h1>COT AI <span class="dot">·</span> BOARD</h1>
+    <p class="sub">COT งวด {esc(d['cot_week'] or '—')} · ราคาถึง {esc(d['daily_latest'])} · ตรวจข้อมูล {ts_txt}</p>
+  </div>
+  <div class="qa">{qa_chip}<span class="muted small">ตรวจล่าสุด</span></div>
+</header>
+
+<nav class="nav">
+  <a href="#plans">แผน XAU/NQ</a><a href="#assets">11 ทรัพย์สิน</a><a href="#board">กระดานคู่</a>
+  <a href="#fund">กองทุน 5</a><a href="#ia">IA เต็มตาราง</a><a href="#corr">Corr</a><a href="#charts">กราฟ EW</a>
+</nav>
+
+<p class="note">อัปเดตอัตโนมัติบน GitHub Actions — COT รายสัปดาห์ (CFTC) · ราคา/กราฟรายวัน (Yahoo) · หน้าคือภาพนิ่ง ณ รอบล่าสุด · anchor กระดาน: <b>{esc(d['anchor'])}</b> · cutoff |corr| {esc(d['cutoff'])}</p>
+
+<section id="plans" class="grid2">
+{plan_html(d['plans']['xau'], 'xau')}
+{plan_html(d['plans']['nq'], 'nq')}
+</section>
+
+<section id="assets">
+  <h2 class="sec">Positioning 11 ทรัพย์สิน</h2>
+  <div class="cards">{cards}</div>
+</section>
+
+<section id="board">
+  <h2 class="sec">กระดานเลือกคู่เทรด TOP 10</h2>
+  <div class="scroll"><table class="tbl board">
+    <thead><tr><th>#</th><th>Pair</th><th>Verdict</th><th>ทิศ</th><th>Flow 1W</th><th>%Bias</th><th>|Corr|</th><th>สถานะ</th><th>เหตุผล</th></tr></thead>
+    <tbody>{board}</tbody></table></div>
+  <p class="muted small">{esc(d['guard'])}</p>
+</section>
+
+<section id="fund">
+  <h2 class="sec">กองทุนพูดอะไร — 5 อันดับ</h2>
+  <div class="scroll"><table class="tbl">
+    <thead><tr><th>สินทรัพย์</th><th>Index 46W</th><th>Z 46W</th><th>Comm Z</th><th>สถานะ</th><th>คำแนะนำ</th></tr></thead>
+    <tbody>{fund}</tbody></table></div>
+</section>
+
+<section id="ia">
+  <h2 class="sec">Institutional Analytics — เต็มตาราง</h2>
+  <div class="scroll"><table class="tbl ia">
+    <thead><tr><th>สินทรัพย์</th><th>Net NC</th><th>Index</th><th>Z</th><th>Pctl</th><th>Comm Z</th><th>Δ4W</th><th>Δ13W</th><th>Mom 3W</th><th>สถานะ</th><th>อ่านความหมาย</th></tr></thead>
+    <tbody>{ia}</tbody></table></div>
+</section>
+
+<section id="corr">
+  <h2 class="sec">XAU × NQ100 — ไปด้วยกันไหม</h2>
+  <div class="panel">
+    <div class="corr-list">{corr}</div>
+    <p class="verdict-box">{esc(d['corr_summary'])}</p>
+    <p class="muted small">เกณฑ์: |r| ≥ {esc(b_th[0])} ใช้ยืนยัน · &lt; {esc(b_th[1])} แยกทาง · Δ20D−46W ≥ {esc(b_th[2])} = regime ชั่วคราว · Correlation ไม่บอก lead-lag</p>
+  </div>
+</section>
+
+<section id="charts">
+  <h2 class="sec">กราฟ Elliott Wave (ZigZag + Fib อัตโนมัติ)</h2>
+  <div class="charts">{charts}</div>
+  <p class="muted small">กราฟสร้างจาก Yahoo ณ เวลาที่ snapshot — wave count ยังเป็นการอ่านของคน (ปรึกษาได้ใน Qoder)</p>
+</section>
+
+<footer>
+  <p>ข้อมูล COT จาก CFTC · ราคา/กราฟจาก Yahoo · สร้างด้วย COT AI ({th_now.strftime('%d/%m/%Y %H:%M')})</p>
+  <p class="muted">เพื่อการศึกษา ไม่ใช่คำแนะนำการลงทุน · ตัวเลขเป็น snapshot ไม่ใช่ราคาสด</p>
+</footer>
+</div>
+</body>
+</html>"""
+    return page
+
+
+CSS = """
+:root{
+  --site-bg:#0b1016; --site-fg:#d7e1ef; --site-accent:#d4a94e; --site-on-accent:#0b1016;
+  --site-surface:#0e141c; --site-muted:#8fa3bb; --site-border:#1d2836;
+  --site-font:"Leelawadee UI","Noto Sans Thai","IBM Plex Sans Thai",Tahoma,system-ui,sans-serif;
+  --site-radius:14px;
+  --up:#e5534b; --down:#2ea36b; --gold:#d4a94e; --blue:#5aa7d8;
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--site-bg);color:var(--site-fg);font-family:var(--site-font);
+  font-size:calc(15px*var(--site-type,1));line-height:1.55}
+a{color:var(--blue);text-decoration:none}
+.wrap{max-width:1180px;margin:0 auto;padding:calc(18px*var(--site-space,1)) calc(16px*var(--site-space,1)) 48px}
+h1{font-size:calc(24px*var(--site-type,1));margin:0 0 2px}
+h2{font-size:calc(18px*var(--site-type,1));margin:0 0 calc(10px*var(--site-space,1))}
+h3{font-size:calc(13px*var(--site-type,1));margin:14px 0 6px;color:var(--site-muted);text-transform:uppercase;letter-spacing:.04em}
+.dot{color:var(--gold)}
+.sub{margin:0;color:var(--site-muted);font-size:calc(12.5px*var(--site-type,1))}
+.top{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap;margin-bottom:calc(12px*var(--site-space,1))}
+.qa{display:flex;flex-direction:column;align-items:flex-end;gap:4px}
+.nav{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 calc(12px*var(--site-space,1));font-size:calc(12.5px*var(--site-type,1))}
+.nav a{background:var(--site-surface);border:1px solid var(--site-border);border-radius:999px;padding:4px 11px;color:var(--site-fg);transition:border-color calc(180ms*var(--site-motion,1))}
+.nav a:hover{border-color:var(--site-accent)}
+.note{background:var(--site-surface);border:1px solid var(--site-border);border-left:3px solid var(--site-accent);
+  border-radius:var(--site-radius);padding:10px 12px;font-size:calc(12.5px*var(--site-type,1));color:var(--site-muted);margin:0 0 calc(18px*var(--site-space,1))}
+section{margin:0 0 calc(26px*var(--site-space,1))}
+.sec{margin-top:calc(26px*var(--site-space,1))}
+.panel{background:var(--site-surface);border:1px solid var(--site-border);border-radius:var(--site-radius);
+  padding:calc(14px*var(--site-space,1))}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media(max-width:900px){.grid2{grid-template-columns:1fr}}
+.plan h2{color:var(--gold);font-size:calc(16px*var(--site-type,1))}
+.plan .lead{margin:0 0 6px;font-size:calc(13px*var(--site-type,1));color:var(--site-fg);background:#101822;border:1px solid var(--site-border);border-radius:8px;padding:8px 10px}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}
+.card{background:var(--site-surface);border:1px solid var(--site-border);border-radius:var(--site-radius);padding:12px}
+.card-top{display:flex;justify-content:space-between;align-items:flex-start;gap:6px}
+.sym{font-weight:700;font-size:calc(15px*var(--site-type,1))}
+.card .sub{font-size:calc(11.5px*var(--site-type,1));color:var(--site-muted)}
+.price{font-size:calc(20px*var(--site-type,1));font-weight:700;margin-top:8px;font-variant-numeric:tabular-nums}
+.code{font-size:calc(11px*var(--site-type,1));color:var(--site-muted);font-weight:400}
+.chg{font-size:calc(12px*var(--site-type,1));margin-bottom:10px;font-variant-numeric:tabular-nums}
+.chg.up{color:var(--up)} .chg.down{color:var(--down)}
+.muted{color:var(--site-muted)} .small{font-size:calc(11.5px*var(--site-type,1))}
+.meter-label{display:flex;justify-content:space-between;font-size:calc(11px*var(--site-type,1));color:var(--site-muted)}
+.meter-bar{height:6px;background:#101a25;border:1px solid var(--site-border);border-radius:999px;overflow:hidden;margin:3px 0 8px}
+.meter-bar i{display:block;height:100%;background:linear-gradient(90deg,var(--gold),#e08a3c)}
+.kv{display:grid;grid-template-columns:1fr 1fr;gap:2px 10px;margin:0;font-size:calc(11.5px*var(--site-type,1))}
+.kv div{display:flex;justify-content:space-between;border-bottom:1px dashed #16202c;padding:2px 0}
+.kv dt{color:var(--site-muted);margin:0} .kv dd{margin:0;font-variant-numeric:tabular-nums}
+.chip{display:inline-block;font-size:calc(10.5px*var(--site-type,1));border-radius:999px;padding:2px 8px;border:1px solid var(--site-border);white-space:nowrap}
+.chip.up{color:#ffd7d3;background:#3a1512;border-color:#7d2a24}
+.chip.down{color:#d2f5e2;background:#0f2c1f;border-color:#2a6347}
+.chip.warn{color:#ffe9b8;background:#382a09;border-color:#7d6120}
+.chip.neutral{color:var(--site-muted);background:#121b26}
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--site-border);border-radius:10px}
+.tbl{border-collapse:collapse;width:100%;min-width:640px;font-size:calc(12.5px*var(--site-type,1))}
+.tbl th{position:sticky;top:0;background:#101821;color:var(--site-muted);text-align:left;font-weight:600;
+  padding:7px 9px;border-bottom:1px solid var(--site-border);white-space:nowrap;z-index:1}
+.tbl td{padding:7px 9px;border-bottom:1px solid #131d28;vertical-align:top}
+.tbl tr:last-child td{border-bottom:none}
+.tbl.tbl tbody tr:hover{background:#101821}
+.tbl.ia{min-width:1080px}
+.mono{font-family:ui-monospace,"Cascadia Mono",Consolas,monospace;font-variant-numeric:tabular-nums;white-space:nowrap}
+.up-row td:first-child{box-shadow:inset 3px 0 0 var(--up)}
+.down-row td:first-child{box-shadow:inset 3px 0 0 var(--down)}
+.warn-row td:first-child{box-shadow:inset 3px 0 0 #c99a2e}
+details{margin-top:10px;border-top:1px solid var(--site-border);padding-top:8px}
+summary{cursor:pointer;color:var(--blue);font-size:calc(12.5px*var(--site-type,1));margin-bottom:6px}
+.corr-list{display:grid;gap:6px}
+.corr-row{display:grid;grid-template-columns:200px 1fr 64px 96px;gap:8px;align-items:center;font-size:calc(12.5px*var(--site-type,1))}
+@media(max-width:720px){.corr-row{grid-template-columns:130px 1fr 58px;grid-auto-rows:auto}.corr-row .chip{grid-column:3}}
+.corr-bar{height:8px;background:#101a25;border:1px solid var(--site-border);border-radius:999px;overflow:hidden}
+.corr-bar i{display:block;height:100%}
+.corr-bar i.up{background:var(--up)} .corr-bar i.down{background:var(--down)}
+.corr-val{text-align:right}
+.verdict-box{background:#1a1710;border:1px solid #4d3f1d;border-radius:8px;padding:9px 11px;margin:12px 0 6px;font-weight:600;font-size:calc(13px*var(--site-type,1))}
+.charts{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:900px){.charts{grid-template-columns:1fr}}
+.chart{margin:0;background:var(--site-surface);border:1px solid var(--site-border);border-radius:var(--site-radius);overflow:hidden}
+.chart img{display:block;width:100%;height:auto}
+.chart figcaption{padding:8px 10px;font-size:calc(12px*var(--site-type,1));color:var(--site-muted);border-top:1px solid var(--site-border)}
+footer{margin-top:30px;padding-top:14px;border-top:1px solid var(--site-border);font-size:calc(11.5px*var(--site-type,1));color:var(--site-muted)}
+footer p{margin:2px 0}
+"""
+
+
+if __name__ == "__main__":
+    DIST.mkdir(parents=True, exist_ok=True)
+    data = load()
+    data["charts"] = render_charts()
+    (DIST / "styles.css").write_text(CSS, encoding="utf-8")
+    (DIST / "index.html").write_text(build(data), encoding="utf-8")
+    print("built:", DIST / "index.html")

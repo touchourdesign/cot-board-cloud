@@ -1,0 +1,94 @@
+# -*- coding: utf-8 -*-
+"""Daily job: append a new daily-close row (Yahoo + ECB) to data/daily_close.csv."""
+import csv
+import datetime as dt
+import json
+import sys
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CSV = ROOT / "data" / "daily_close.csv"
+COLS = ["EURUSD", "GBPUSD", "USDCAD", "AUDUSD", "NZDUSD", "USDCHF", "USDJPY", "USD", "XAU", "NQ100", "Oil"]
+YAHOO = "https://query1.finance.yahoo.com/v8/finance/chart/{sym}?interval=1d&range=1mo"
+FX_URL = "https://api.frankfurter.app/{date}?from=USD"
+YMAP = {"USD": "DX-Y.NYB", "XAU": "GC=F", "NQ100": "^NDX", "Oil": "CL=F"}
+
+
+def jget(url, tries=3):
+    last = None
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            return json.load(urllib.request.urlopen(req, timeout=40))
+        except Exception as e:  # rate limit / transient
+            last = e
+            time.sleep(3 * (i + 1))
+    raise RuntimeError(f"fetch failed {url}: {last}")
+
+
+def closes(sym):
+    res = jget(YAHOO.format(sym=urllib.parse.quote(sym)))["chart"]["result"][0]
+    q = res["indicators"]["quote"][0]
+    out = {}
+    for i, t in enumerate(res["timestamp"]):
+        c = q["close"][i]
+        if c is None:
+            continue
+        d = dt.datetime.fromtimestamp(t, dt.timezone.utc).date()
+        out[d] = float(c)
+    return out
+
+
+def fx_for(day):
+    d = jget(FX_URL.format(date=day.isoformat()))
+    if d.get("date") != day.isoformat():
+        return None
+    r = d["rates"]
+    inv = lambda x: round(1.0 / x, 6)  # noqa: E731
+    return {
+        "EURUSD": inv(r["EUR"]), "GBPUSD": inv(r["GBP"]), "USDCAD": r["CAD"],
+        "AUDUSD": inv(r["AUD"]), "NZDUSD": inv(r["NZD"]), "USDCHF": r["CHF"], "USDJPY": r["JPY"],
+    }
+
+
+def main():
+    rows = list(csv.reader(open(CSV, encoding="utf-8")))
+    header, body = rows[0], rows[1:]
+    last_date = dt.date.fromisoformat(body[-1][0])
+    px = {k: closes(s) for k, s in YMAP.items()}
+    g = px["XAU"]
+    added = 0
+    for day in sorted(g):
+        if day <= last_date:
+            continue
+        if not all(day in px[k] for k in YMAP):
+            continue
+        try:
+            fx = fx_for(day)
+        except Exception as e:
+            print("fx skip", day, e)
+            continue
+        if fx is None:
+            print("fx not business day", day)
+            continue
+        row = [day.isoformat(), fx["EURUSD"], fx["GBPUSD"], fx["USDCAD"], fx["AUDUSD"],
+               fx["NZDUSD"], fx["USDCHF"], fx["USDJPY"], round(px["USD"][day], 2),
+               round(px["XAU"][day], 2), round(px["NQ100"][day], 4), round(px["Oil"][day], 2)]
+        body.append(row)
+        added += 1
+        print("append", row)
+    if not added:
+        print(f"no new trading day after {last_date}")
+        return
+    with open(CSV, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(header)
+        w.writerows(body)
+    print("csv rows:", len(body), "latest:", body[-1][0])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

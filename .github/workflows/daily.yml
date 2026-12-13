@@ -1,0 +1,63 @@
+name: daily-prices
+
+on:
+  schedule:
+    - cron: "20 0 * * *"   # 07:20 Thai time
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: cot-data-write
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-thai-tlwg
+          pip install --quiet openpyxl matplotlib
+
+      - name: Append new daily close row(s)
+        run: python engine/daily.py
+
+      - name: Build site
+        run: python engine/build_site.py
+
+      - name: Commit data changes
+        run: |
+          git config user.name "cot-bot"
+          git config user.email "cot-bot@users.noreply.github.com"
+          git add data/daily_close.csv
+          git diff --cached --quiet || git commit -m "data: daily close $(date -u +%F)"
+          git push
+
+      - uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

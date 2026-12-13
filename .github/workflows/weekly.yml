@@ -1,0 +1,69 @@
+name: weekly-cot
+
+on:
+  schedule:
+    - cron: "0 1 * * 6"   # Saturday 08:00 Thai time (CFTC publishes Friday evening US)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: cot-data-write
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libreoffice-calc python3-uno fonts-thai-tlwg
+          pip install --quiet openpyxl matplotlib
+
+      - name: Catch up daily prices
+        run: python engine/daily.py
+
+      - name: Apply new CFTC COT week
+        run: python engine/weekly_update.py
+
+      - name: Recalculate workbook formulas (LibreOffice)
+        run: /usr/bin/python3 engine/recalc.py data/COT_DATA.xlsx
+
+      - name: Build site
+        run: python engine/build_site.py
+
+      - name: Commit data changes
+        run: |
+          git config user.name "cot-bot"
+          git config user.email "cot-bot@users.noreply.github.com"
+          git add data/COT_DATA.xlsx data/daily_close.csv
+          git diff --cached --quiet || git commit -m "data: weekly COT + prices $(date -u +%F)"
+          git push
+
+      - uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
