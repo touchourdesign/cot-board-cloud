@@ -95,6 +95,9 @@ def flow_stats(w, rows):
         if len(vols) >= 6:
             base = vols[-21:-1]
             ratio = vols[-1] / (sum(base) / len(base)) if sum(base) else None
+        v_last = vols[-1] if vols else None
+        v_prev = vols[-2] if len(vols) >= 2 else None
+        v_chg = ((v_last / v_prev - 1) * 100) if (v_last and v_prev) else None
         if ratio is None:
             vlbl, vcls = "—", "neutral"
         elif ratio >= 1.2:
@@ -119,8 +122,22 @@ def flow_stats(w, rows):
             d_oi_pct=((oi2 / oi3 - 1) * 100) if (oi2 and oi3) else None,
             d_nc=nc2 - nc3, chg=((p2 / p3 - 1) * 100) if (p2 and p3) else None,
             ratio=ratio, vlbl=vlbl, vcls=vcls,
+            v_last=v_last, v_prev=v_prev, v_chg=v_chg,
         ))
     return out
+
+
+def vol_prev_html(f):
+    if not f.get("v_last"):
+        return ""
+    prev = f.get("v_prev")
+    if not prev:
+        return f"volume {num(f['v_last'], 0)}"
+    c = f.get("v_chg") or 0
+    cls = "up" if c > 0 else ("down" if c < 0 else "muted")
+    arrow = "▲" if c > 0 else ("▼" if c < 0 else "=")
+    return (f"ล่าสุด {num(f['v_last'], 0)} · วันก่อน {num(prev, 0)} "
+            f'<span class="{cls}">{arrow} {c:+.1f}%</span>')
 
 
 def load():
@@ -369,7 +386,8 @@ def build(d):
         f"""<tr><td><b>{esc(f['sym'])}</b></td><td>{chip(f['flag'], f['cls'])}</td>
         <td class="mono">{num(f['d_oi'], 0, True)} <span class="muted small">({pct(f['d_oi_pct'], 2)})</span></td>
         <td class="mono">{pct(f['chg'], 2)}</td>
-        <td class="mono">{f"{f['ratio']:.2f}x" if f['ratio'] is not None else "—"} {chip(f['vlbl'], f['vcls'])}</td>
+        <td class="mono">{f"{f['ratio']:.2f}x" if f['ratio'] is not None else "—"} {chip(f['vlbl'], f['vcls'])}
+        <div class="small muted">{vol_prev_html(f)}</div></td>
         <td class="muted">{esc(f['why'])}</td></tr>"""
         for f in d["flow"])
 
@@ -423,9 +441,10 @@ def build(d):
     <tbody>{flow}</tbody></table></div>
   <div class="panel" style="margin-top:10px">
     <p class="small" style="margin:0 0 6px"><b>วิธีอ่าน Volume</b> — ratio = volume วันล่าสุด ÷ เฉลี่ย 20 วัน:
-    <b>≥ 1.2x = หนุน</b> (นับว่ายืนยันแรง) · 0.8–1.2x = ปกติ · <b>&lt; 0.8x = เบา</b> (การขึ้น/ลงยังไม่น่าเชื่อถือ)</p>
+    <b>≥ 1.2x = หนุน</b> (นับว่ายืนยันแรง) · 0.8–1.2x = ปกติ · <b>&lt; 0.8x = เบา</b> (การขึ้น/ลงยังไม่น่าเชื่อถือ)<br>
+    บรรทัดล่าง = volume ล่าสุดเทียบวันก่อนหน้า (<span class="up">▲ เพิ่ม</span> / <span class="down">▼ ลด</span>) — ดูว่า volume กำลังโตขึ้นหรือหดลง</p>
     <p class="small muted" style="margin:0 0 6px"><b>ธงเงินflow</b> — ราคา↑+OI↑ = เงินใหม่เข้า · ราคา↑+OI↓ = short covering · ราคา↓+OI↑ = เงินใหม่ short · ราคา↓+OI↓ = long liquidation</p>
-    <p class="small muted" style="margin:0">OI/Net NC = รายสัปดาห์ (CFTC วันอังคาร ออกศุกร์) · Volume = รายวัน (Yahoo; EUR ใช้ ETF FXE (Euro proxy)) · ไม่ใช่ realtime — บอกสถานะ "หลังตลาดปิด" เท่านั้น</p>
+    <p class="small muted" style="margin:0">OI/Net NC = รายสัปดาห์ (CFTC วันอังคาร ออกศุกร์) · Volume รายวัน = ETF proxy (Yahoo): GLD ทอง · QQQ NQ · USO น้ำมัน · FXE EUR (volume ฟิวเจอร์บน Yahoo มาช้าและคัดลอกค่าเก่า) · ไม่ใช่ realtime — บอกสถานะ "หลังตลาดปิด" เท่านั้น</p>
   </div>
 </section>
 

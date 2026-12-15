@@ -16,7 +16,7 @@ YAHOO = "https://query1.finance.yahoo.com/v8/finance/chart/{sym}?interval=1d&ran
 FX_URL = "https://api.frankfurter.app/{date}?from=USD"
 YMAP = {"USD": "DX-Y.NYB", "XAU": "GC=F", "NQ100": "^NDX", "Oil": "CL=F"}
 VOLCOLS = ["VOL_XAU", "VOL_NQ", "VOL_OIL", "VOL_EUR"]
-VYMAP = {"VOL_XAU": "GC=F", "VOL_NQ": "NQ=F", "VOL_OIL": "CL=F", "VOL_EUR": "FXE"}
+VYMAP = {"VOL_XAU": "GLD", "VOL_NQ": "QQQ", "VOL_OIL": "USO", "VOL_EUR": "FXE"}
 
 
 def jget(url, tries=3):
