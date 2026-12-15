@@ -16,7 +16,7 @@ YAHOO = "https://query1.finance.yahoo.com/v8/finance/chart/{sym}?interval=1d&ran
 FX_URL = "https://api.frankfurter.app/{date}?from=USD"
 YMAP = {"USD": "DX-Y.NYB", "XAU": "GC=F", "NQ100": "^NDX", "Oil": "CL=F"}
 VOLCOLS = ["VOL_XAU", "VOL_NQ", "VOL_OIL", "VOL_EUR"]
-VYMAP = {"VOL_XAU": "GC=F", "VOL_NQ": "NQ=F", "VOL_OIL": "CL=F", "VOL_EUR": "6E=F"}
+VYMAP = {"VOL_XAU": "GC=F", "VOL_NQ": "NQ=F", "VOL_OIL": "CL=F", "VOL_EUR": "FXE"}
 
 
 def jget(url, tries=3):
@@ -92,7 +92,26 @@ def main():
         body.append(row)
         added += 1
         print("append", row)
-    if not added:
+    # Yahoo finalizes futures volume with a lag (newest bar repeats the prior day's
+    # figure); rewrite VOL cells for recent rows so the ratio self-heals.
+    hdr_idx = {c: header.index(c) for c in VOLCOLS}
+    recent = set(sorted(g)[-10:])
+    refreshed = 0
+    for r in body:
+        try:
+            d = dt.date.fromisoformat(r[0])
+        except ValueError:
+            continue
+        if d not in recent:
+            continue
+        for c in VOLCOLS:
+            v = vx[c].get(d)
+            if v and str(r[hdr_idx[c]]) != str(v):
+                r[hdr_idx[c]] = v
+                refreshed += 1
+    if refreshed:
+        print("refreshed volume cells:", refreshed)
+    if not added and not refreshed:
         print(f"no new trading day after {last_date}")
         return
     with open(CSV, "w", newline="", encoding="utf-8") as f:
