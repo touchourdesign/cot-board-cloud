@@ -322,12 +322,14 @@ def verdict_cls(v):
     return "neutral"
 
 
-def status_cls(s):
-    s = str(s or "")
-    if "ฝั่งซื้อ" in s:
-        return "up"
-    if "ฝั่งขาย" in s:
+def idx_state_cls(c):
+    idx = c["index"] or 0
+    if str(c["status"]) == "ปกติ":
+        return "neutral"
+    if idx >= 80:
         return "down"
+    if idx <= 20:
+        return "up"
     return "neutral"
 
 
@@ -340,7 +342,7 @@ def card_html(c, price):
     return f"""
     <article class="card">
       <div class="card-top"><div><div class="sym">{esc(sym)}</div><div class="sub">{esc(THAI.get(sym, sym))}</div></div>
-        {chip(c["status"], status_cls(c["status"]))}</div>
+        {chip(c["status"], idx_state_cls(c))}</div>
       <div class="price">{num(p.get("price"), 2 if sym in ("USD", "XAU", "NQ100", "Oil", "JPY") else 4)} <span class="code">{esc(p.get("code", ""))}</span></div>
       <div class="chg {chg_cls}">{pct(chg, 2)} <span class="muted">vs ปิดก่อน</span></div>
       <div class="meter"><div class="meter-label"><span>COT Index 46W</span><b>{num(idx, 0)}</b></div>
@@ -350,6 +352,40 @@ def card_html(c, price):
         <div><dt>Z 46W</dt><dd>{num(c["z"], 2, True)}</dd></div>
         <div><dt>Δ4W</dt><dd>{num(c["d4w"], 0, True)}</dd></div>
         <div><dt>Mom 3W</dt><dd>{pct(c["mom"], 1)}</dd></div>
+      </dl>
+    </article>"""
+
+
+def idx_card_html(c):
+    idx = float(c["index"] or 0)
+    z = c["z"]
+    commz = c["commz"]
+    ext_long = idx >= 80
+    ext_short = idx <= 20
+    cls = "down" if ext_long else ("up" if ext_short else "neutral")
+    flags = []
+    if ext_long:
+        flags.append(chip("ซื้อตึง · ระวังกลับตัวลง", "down"))
+    elif ext_short:
+        flags.append(chip("ขายตึง · เอนเอียงเด้งขึ้น", "up"))
+    if (ext_long and (commz or 0) < 0) or (ext_short and (commz or 0) > 0):
+        flags.append(chip("Commercial สวน — สัญญาณกลับตัว", "warn"))
+    if abs(z or 0) >= 1.5:
+        flags.append(chip("Z ผิดปกติ (|Z|≥1.5)", "warn"))
+    return f"""
+    <article class="idx-card {cls}">
+      <div class="idx-head"><div><span class="idx-sym">{esc(c['sym'])}</span> <span class="muted small">{esc(THAI.get(c['sym'], ''))}</span></div>{chip(c['status'], idx_state_cls(c))}</div>
+      <div class="idx-num"><b>{idx:.0f}</b><span class="muted">/100</span><span class="idx-z">Z 46W <b>{num(z, 2, True)}</b></span></div>
+      <div class="idx-gauge" role="img" aria-label="COT Index {idx:.0f} จาก 100"><i style="left:{max(1, min(99, idx)):.1f}%"></i></div>
+      <div class="idx-ends"><span>0 · ขายตึง</span><span>50</span><span>ซื้อตึง · 100</span></div>
+      <div class="idx-flags">{''.join(flags)}</div>
+      <dl class="kv">
+        <div><dt>Net NC</dt><dd>{num(c['net'], 0, True)}</dd></div>
+        <div><dt>Pctl 48W</dt><dd>{num(c['pctl'], 0)}%</dd></div>
+        <div><dt>Comm Z</dt><dd>{num(commz, 2, True)}</dd></div>
+        <div><dt>Mom 3W</dt><dd>{pct(c['mom'], 1)}</dd></div>
+        <div><dt>ΔNet 4W</dt><dd>{num(c['d4w'], 0, True)}</dd></div>
+        <div><dt>ΔNet 13W</dt><dd>{num(c['d13w'], 0, True)}</dd></div>
       </dl>
     </article>"""
 
@@ -386,6 +422,19 @@ def plan_html(p, key):
 
 def build(d):
     cards = "".join(card_html(c, d["prices"]) for c in d["cards"])
+
+    idx_sorted = sorted(d["cards"], key=lambda c: (0 if c["sym"] == "XAU" else (1 if c["sym"] == "NQ100" else 2)))
+    idx_cards = "".join(idx_card_html(c) for c in idx_sorted)
+    ext = sorted([c for c in d["cards"] if (c["index"] or 0) >= 80 or (c["index"] or 0) <= 20],
+                 key=lambda c: c["index"] or 0)
+    parts = []
+    for c in ext:
+        hi = (c["index"] or 0) >= 80
+        s = f"<b>{esc(c['sym'])}</b> Index {c['index']:.0f} ({'ซื้อตึง' if hi else 'ขายตึง'})"
+        if (hi and (c["commz"] or 0) < 0) or (not hi and (c["commz"] or 0) > 0):
+            s += " · Commercial สวน"
+        parts.append(s)
+    idx_sum = ("ตึงสุดขั้ว: " + "&nbsp; ·&nbsp; ".join(parts)) if parts else ""
 
     board = "".join(
         f"""<tr class="{verdict_cls(b['verdict'])}-row">
@@ -469,8 +518,8 @@ def build(d):
 </header>
 
 <nav class="nav">
-  <a href="#plans">แผน XAU/NQ</a><a href="#assets">11 ทรัพย์สิน</a><a href="#flow">Flow</a><a href="#board">กระดานคู่</a>
-  <a href="#fund">กองทุน 5</a><a href="#ia">IA เต็มตาราง</a><a href="#corr">Corr</a><a href="#charts">กราฟ EW</a>
+  <a href="#plans">แผน XAU/NQ</a><a href="#cotidx">COT Index &amp; Z</a><a href="#assets">11 ทรัพย์สิน</a><a href="#board">กระดานคู่</a>
+  <a href="#fund">กองทุน 5</a><a href="#ia">IA เต็มตาราง</a><a href="#corr">Corr</a><a href="#charts">กราฟ EW</a><a href="#flow">Flow proxy</a>
 </nav>
 
 <p class="note">อัปเดตอัตโนมัติบน GitHub Actions — COT รายสัปดาห์ (CFTC) · ราคา/กราฟรายวัน (Yahoo) · หน้าคือภาพนิ่ง ณ รอบล่าสุด · anchor กระดาน: <b>{esc(d['anchor'])}</b> · cutoff |corr| {esc(d['cutoff'])}</p>
@@ -480,23 +529,21 @@ def build(d):
 {plan_html(d['plans']['nq'], 'nq')}
 </section>
 
+<section id="cotidx">
+  <h2 class="sec">COT Index &amp; Z — มาตรวัดกองทุน (V1700 · Institutional_Analytics)</h2>
+  <p class="idx-sum">{idx_sum}</p>
+  <div class="idx-grid">{idx_cards}</div>
+  <div class="panel" style="margin-top:10px">
+    <p class="small muted" style="margin:0"><b>COT Index 46W</b> = Net ของกองทุนอยู่ตรงไหนของช่วงต่ำสุด–สูงสุด 46 สัปดาห์ (0–100): <b>≥80 = ซื้อตึงมาก</b> (เสี่ยงกลับตัวลง) · <b>≤20 = ขายตึงมาก</b> (เอนเอียงเด้งขึ้น) · 40–60 = กลาง ·
+    <b>Z 46W</b> = Net ห่างค่าเฉลี่ยกี่เท่าของ SD (|Z| ≥ 1.5 = ผิดปกติเชิงสถิติ มักเห็นก่อนจุดกลับตัว) · <b>Pctl 48W</b> = เทียบค่าอดีต 48 สัปดาห์ ·
+    <b>Comm Z</b> = ผู้ค้าจริง/เฮดจ์เจอร์: ถ้าอยู่คนละทางกับสเปกที่ตึงสุดขั้ว = เงินฉลาดสวน (สัญญาณกลับตัว) · <b>ΔNet 4W/13W</b> = เงิน Non-Commercial ไหลเข้า (+) / ออก (−) ·
+    <b>Mom 3W</b> = Net ขยับกี่ % ของ range 46W ใน 3 สัปดาห์ (±20% ขึ้นไป = ไหลแรงผิดปกติ) · ที่มา: ชีต Institutional_Analytics ใน COT_DATA.xlsx (V1700) · ธง heuristic รายสัปดาห์แบบง่ายดูที่ส่วน Flow proxy ท้ายหน้า</p>
+  </div>
+</section>
+
 <section id="assets">
   <h2 class="sec">Positioning 11 ทรัพย์สิน</h2>
   <div class="cards">{cards}</div>
-</section>
-
-<section id="flow">
-  <h2 class="sec">Flow proxy — เงินเข้า/ออก 4 สินทรัพย์ (ฟรี)</h2>
-  <div class="scroll"><table class="tbl flow">
-    <thead><tr><th>สินทรัพย์</th><th>Flow สัปดาห์</th><th>ΔOI (สัปดาห์)</th><th>ราคา 1W</th><th>Volume / เฉลี่ย 20D</th><th>อ่านว่า</th></tr></thead>
-    <tbody>{flow}</tbody></table></div>
-  <div class="panel" style="margin-top:10px">
-    <p class="small" style="margin:0 0 6px"><b>วิธีอ่าน Volume</b> — ratio = volume วันล่าสุด ÷ เฉลี่ย 20 วัน:
-    <b>≥ 1.2x = หนุน</b> (นับว่ายืนยันแรง) · 0.8–1.2x = ปกติ · <b>&lt; 0.8x = เบา</b> (การขึ้น/ลงยังไม่น่าเชื่อถือ)<br>
-    บรรทัดล่าง = volume ล่าสุดเทียบวันก่อนหน้า (<span class="up">▲ เพิ่ม</span> / <span class="down">▼ ลด</span>) — ดูว่า volume กำลังโตขึ้นหรือหดลง</p>
-    <p class="small muted" style="margin:0 0 6px"><b>ธงเงินflow</b> — ราคา↑+OI↑ = เงินใหม่เข้า · ราคา↑+OI↓ = short covering · ราคา↓+OI↑ = เงินใหม่ short · ราคา↓+OI↓ = long liquidation</p>
-    <p class="small muted" style="margin:0">OI/Net NC = รายสัปดาห์ (CFTC วันอังคาร ออกศุกร์) · Volume รายวัน = ETF proxy (Yahoo): GLD ทอง · QQQ NQ · USO น้ำมัน · FXE EUR (volume ฟิวเจอร์บน Yahoo มาช้าและคัดลอกค่าเก่า) · ไม่ใช่ realtime — บอกสถานะ "หลังตลาดปิด" เท่านั้น</p>
-  </div>
 </section>
 
 <section id="board">
@@ -535,6 +582,21 @@ def build(d):
   <div class="ew-list">{ew_panels}</div>
   <div class="charts">{charts}</div>
   <p class="muted small">แท่งเทียน/ราคาอัปเดตอัตโนมัติจาก Yahoo ทุกวัน · ป้ายเวฟ โซนเป้า และเส้นทริกเกอร์ = count ที่ Qoder ตรวจด้วยตา เก็บใน <span class="mono">data/ew_count.json</span> (อัปเดตเมื่อโครงสร้างเปลี่ยน) · บรรทัดสถานะคำนวณใหม่จากราคาล่าสุดอัตโนมัติ · กราฟที่ไม่มี count แสดง ZigZag+Fib อัตโนมัติ · ทองคำแสดงเป็นสปอต (ฟิวเจอร์ส – basis)</p>
+</section>
+
+<section id="flow">
+  <h2 class="sec">Flow proxy — เงินเข้า/ออก 4 สินทรัพย์ (ตัวเสริม · heuristic สั้น ๆ)</h2>
+  <p class="muted small" style="margin:0 0 8px">ธงด้านล่างเป็นกฎเร็ว ๆ จาก OI + ราคารายสัปดาห์ (ไม่ใช่ตัวชี้วัดหลัก) — ตัววัดกองทุนจริงดูที่ <a href="#cotidx">COT Index &amp; Z</a> ด้านบน</p>
+  <div class="scroll"><table class="tbl flow">
+    <thead><tr><th>สินทรัพย์</th><th>Flow สัปดาห์</th><th>ΔOI (สัปดาห์)</th><th>ราคา 1W</th><th>Volume / เฉลี่ย 20D</th><th>อ่านว่า</th></tr></thead>
+    <tbody>{flow}</tbody></table></div>
+  <div class="panel" style="margin-top:10px">
+    <p class="small" style="margin:0 0 6px"><b>วิธีอ่าน Volume</b> — ratio = volume วันล่าสุด ÷ เฉลี่ย 20 วัน:
+    <b>≥ 1.2x = หนุน</b> (นับว่ายืนยันแรง) · 0.8–1.2x = ปกติ · <b>&lt; 0.8x = เบา</b> (การขึ้น/ลงยังไม่น่าเชื่อถือ)<br>
+    บรรทัดล่าง = volume ล่าสุดเทียบวันก่อนหน้า (<span class="up">▲ เพิ่ม</span> / <span class="down">▼ ลด</span>) — ดูว่า volume กำลังโตขึ้นหรือหดลง</p>
+    <p class="small muted" style="margin:0 0 6px"><b>ธงเงินflow</b> — ราคา↑+OI↑ = เงินใหม่เข้า · ราคา↑+OI↓ = short covering · ราคา↓+OI↑ = เงินใหม่ short · ราคา↓+OI↓ = long liquidation</p>
+    <p class="small muted" style="margin:0">OI/Net NC = รายสัปดาห์ (CFTC วันอังคาร ออกศุกร์) · Volume รายวัน = ETF proxy (Yahoo): GLD ทอง · QQQ NQ · USO น้ำมัน · FXE EUR (volume ฟิวเจอร์บน Yahoo มาช้าและคัดลอกค่าเก่า) · ไม่ใช่ realtime — บอกสถานะ "หลังตลาดปิด" เท่านั้น</p>
+  </div>
 </section>
 
 <footer>
@@ -578,6 +640,7 @@ section{margin:0 0 calc(26px*var(--site-space,1))}
 .panel{background:var(--site-surface);border:1px solid var(--site-border);border-radius:var(--site-radius);
   padding:calc(14px*var(--site-space,1))}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.grid2>*{min-width:0}
 @media(max-width:900px){.grid2{grid-template-columns:1fr}}
 .plan h2{color:var(--gold);font-size:calc(16px*var(--site-type,1))}
 .plan .lead{margin:0 0 6px;font-size:calc(13px*var(--site-type,1));color:var(--site-fg);background:#101822;border:1px solid var(--site-border);border-radius:8px;padding:8px 10px}
@@ -597,6 +660,23 @@ section{margin:0 0 calc(26px*var(--site-space,1))}
 .kv{display:grid;grid-template-columns:1fr 1fr;gap:2px 10px;margin:0;font-size:calc(11.5px*var(--site-type,1))}
 .kv div{display:flex;justify-content:space-between;border-bottom:1px dashed #16202c;padding:2px 0}
 .kv dt{color:var(--site-muted);margin:0} .kv dd{margin:0;font-variant-numeric:tabular-nums}
+.idx-sum{background:#101822;border:1px solid var(--site-border);border-left:3px solid var(--site-accent);border-radius:8px;padding:8px 10px;margin:0 0 10px;font-size:calc(12.5px*var(--site-type,1))}
+.idx-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:10px}
+.idx-card{background:var(--site-surface);border:1px solid var(--site-border);border-top:3px solid var(--site-border);border-radius:var(--site-radius);padding:12px}
+.idx-card.up{border-top-color:var(--up)}
+.idx-card.down{border-top-color:var(--down)}
+.idx-head{display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px}
+.idx-sym{font-weight:700;font-size:calc(15px*var(--site-type,1))}
+.idx-num{display:flex;align-items:baseline;gap:4px;font-variant-numeric:tabular-nums}
+.idx-num>b{font-size:calc(28px*var(--site-type,1));line-height:1.1}
+.idx-z{margin-left:auto;font-size:calc(12.5px*var(--site-type,1));color:var(--site-muted)}
+.idx-z b{color:var(--site-fg)}
+.idx-gauge{position:relative;height:10px;border-radius:999px;border:1px solid var(--site-border);margin:8px 0 2px;
+  background:linear-gradient(90deg,rgba(46,163,107,.55) 0 20%,#141d29 20% 80%,rgba(229,83,75,.55) 80% 100%)}
+.idx-gauge i{position:absolute;top:-4px;width:4px;height:16px;border-radius:2px;background:#fff;box-shadow:0 0 0 1px #0b1016;transform:translateX(-50%)}
+.idx-ends{display:flex;justify-content:space-between;font-size:calc(10px*var(--site-type,1));color:var(--site-muted);margin-bottom:8px}
+.idx-flags{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 6px}
+.idx-flags:empty{display:none}
 .chip{display:inline-block;font-size:calc(10.5px*var(--site-type,1));border-radius:999px;padding:2px 8px;border:1px solid var(--site-border);white-space:nowrap}
 .chip.up{color:#d2f5e2;background:#0f2c1f;border-color:#2a6347}
 .chip.down{color:#ffd7d3;background:#3a1512;border-color:#7d2a24}
