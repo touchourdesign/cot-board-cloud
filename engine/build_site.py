@@ -5,7 +5,10 @@ import html
 import json
 import re
 import sys
+import urllib.parse
+import urllib.request
 import datetime
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import openpyxl
@@ -17,6 +20,7 @@ CHARTS = DIST / "charts"
 WB = ROOT / "data" / "COT_DATA.xlsx"
 CSV = ROOT / "data" / "daily_close.csv"
 EW_FILE = ROOT / "data" / "ew_count.json"
+LEVELS_FILE = ROOT / "data" / "pair_levels.json"
 TH_MON = ["", "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."]
 
 THAI = {"USD": "ดอลลาร์", "EUR": "ยูโร", "GBP": "ปอนด์", "CAD": "แคนาดา", "AUD": "ออสซี่",
@@ -53,6 +57,88 @@ def pct(v, dec=1, sign=True):
     except Exception:
         return "—"
     return (f"{v:+.{dec}f}%" if sign else f"{v:.{dec}f}%")
+
+
+def fx_usd_per(ccy, row):
+    ccy = str(ccy or "").upper()
+    if ccy == "USD":
+        return 1.0
+    if ccy in ("EUR", "GBP", "AUD", "NZD"):
+        return row.get(ccy + "USD")
+    if ccy in ("CAD", "CHF", "JPY"):
+        v = row.get("USD" + ccy)
+        return (1.0 / v) if v else None
+    return None
+
+
+def pair_quote(pair, row):
+    pair = str(pair or "").upper().strip()
+    if len(pair) != 6:
+        return None
+    a, b = fx_usd_per(pair[:3], row), fx_usd_per(pair[3:], row)
+    if not a or not b:
+        return None
+    return a / b
+
+
+def fetch_pair_quote(pair):
+    """Last daily-bar close from Yahoo for FX pair (e.g. AUDNZD=X) -> (last, prev)."""
+    url = ("https://query1.finance.yahoo.com/v8/finance/chart/"
+           f"{urllib.parse.quote(pair + '=X')}?interval=1d&range=5d")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        res = json.load(urllib.request.urlopen(req, timeout=25))["chart"]["result"][0]
+        cl = [c for c in res["indicators"]["quote"][0]["close"] if c is not None]
+        if cl:
+            return cl[-1], (cl[-2] if len(cl) >= 2 else None)
+    except Exception as e:
+        print("quote fail", pair, e)
+    return None, None
+
+
+def apply_pair_quotes(d):
+    pairs = [str(b["pair"]).upper() for b in d.get("board", [])]
+    if not pairs:
+        return
+    quotes = {}
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for p, (px, prev) in zip(pairs, ex.map(fetch_pair_quote, pairs)):
+            quotes[p] = (px, prev)
+    for b in d["board"]:
+        px, prev = quotes.get(str(b["pair"]).upper(), (None, None))
+        if px:
+            b["px"] = px
+            b["px_chg"] = ((px / prev - 1) * 100) if prev else None
+            b["px_src"] = "yahoo"
+        else:
+            b["px_src"] = "cross"
+
+
+def load_levels():
+    if LEVELS_FILE.exists():
+        try:
+            return json.loads(LEVELS_FILE.read_text(encoding="utf-8"))
+        except Exception as e:
+            print("pair_levels load fail", e)
+    return {}
+
+
+def zone_state(px, lv, near_pct):
+    if not lv or px is None:
+        return None
+    try:
+        lo, hi = float(lv.get("lo")), float(lv.get("hi"))
+    except Exception:
+        return None
+    if lo > hi:
+        lo, hi = hi, lo
+    side = str(lv.get("side", "")).upper()
+    if lo <= px <= hi:
+        return dict(state="hit", lo=lo, hi=hi, side=side, gap=0.0, where="in")
+    gap = (lo - px) if px < lo else (px - hi)
+    pctd = gap / px * 100 if px else None
+    st = "near" if (pctd is not None and pctd <= near_pct) else "far"
+    return dict(state=st, lo=lo, hi=hi, side=side, gap=pctd, where=("below" if px < lo else "above"))
 
 
 def load_csv():
@@ -174,6 +260,12 @@ def load():
         if row[1]:
             d["board"].append(dict(rank=row[0], pair=row[1], verdict=row[2], side=row[3],
                                    flow=row[4], bias=row[5], corr=row[6], status=row[7], reason=row[8]))
+    for b in d["board"]:
+        p2 = pair_quote(b["pair"], rows[-1])
+        p1 = pair_quote(b["pair"], rows[-2]) if len(rows) >= 2 else None
+        b["px"] = p2
+        b["px_chg"] = ((p2 / p1 - 1) * 100) if (p2 and p1) else None
+    d["levels"] = load_levels()
     d["fund"] = []
     for r in range(33, 38):
         row = [dash.cell(r, c).value for c in range(1, 7)]
@@ -436,14 +528,74 @@ def build(d):
         parts.append(s)
     idx_sum = ("ตึงสุดขั้ว: " + "&nbsp; ·&nbsp; ".join(parts)) if parts else ""
 
-    board = "".join(
-        f"""<tr class="{verdict_cls(b['verdict'])}-row">
+    lv_all = d.get("levels") or {}
+    near_pct = lv_all.get("near_pct") or 0.2
+    lv_pairs = lv_all.get("pairs") or {}
+    hits, nears = [], []
+    board_rows = []
+    for b in d["board"]:
+        pair = str(b["pair"]).upper()
+        lv = lv_pairs.get(pair)
+        zs = zone_state(b.get("px"), lv, near_pct)
+        dec = 3 if pair.endswith("JPY") else 5
+        px, ch = b.get("px"), b.get("px_chg")
+        if px is not None:
+            ccls = "up" if (ch or 0) > 0 else ("down" if (ch or 0) < 0 else "muted")
+            carrow = "▲" if (ch or 0) > 0 else ("▼" if (ch or 0) < 0 else "=")
+            px_html = (f'<span class="px mono">{num(px, dec)}</span>'
+                       f'<div class="small {ccls}">{carrow} {pct(ch, 2)}</div>')
+        else:
+            px_html = '<span class="muted">—</span>'
+        if zs:
+            cls_map = {"hit": "hit", "near": "near", "far": "far"}
+            lbl_map = {"hit": "ถึงโซน", "near": "ใกล้โซน", "far": "รอ"}
+            if zs["state"] == "hit":
+                sub = '<div class="small muted">ราคาอยู่ในโซน</div>'
+                hits.append((pair, zs, lv))
+            else:
+                side_txt = "ต่ำกว่าโซน" if zs["where"] == "below" else "สูงกว่าโซน"
+                sub = f'<div class="small muted">{side_txt} · ห่าง {zs["gap"]:.2f}%</div>'
+                if zs["state"] == "near":
+                    nears.append((pair, zs, lv))
+            note = f'<div class="small muted">{esc(lv.get("note", ""))}</div>' if lv.get("note") else ""
+            tf = f' <span class="muted small">{esc(lv.get("tf", ""))}</span>' if lv.get("tf") else ""
+            zone_html = (f'<div class="zone mono">{num(zs["lo"], dec)}–{num(zs["hi"], dec)}'
+                         f'<span class="zone-chip {cls_map[zs["state"]]}">{lbl_map[zs["state"]]}</span>{tf}</div>'
+                         f'{sub}{note}')
+            row_cls = f"{verdict_cls(b['verdict'])}-row" + (" hit-row" if zs["state"] == "hit" else "")
+        else:
+            zone_html = '<span class="muted">—</span><div class="small muted">ยังไม่ระบุโซน</div>'
+            row_cls = f"{verdict_cls(b['verdict'])}-row"
+        board_rows.append(
+            f"""<tr class="{row_cls}">
         <td class="mono">{esc(b['rank'])}</td><td><b>{esc(b['pair'])}</b></td>
+        <td>{px_html}</td>
         <td>{chip(b['verdict'], verdict_cls(b['verdict']))}</td><td>{esc(b['side'])}</td>
+        <td class="zone-cell">{zone_html}</td>
         <td class="mono">{num(b['flow'], 0, True)}</td><td class="mono">{num(b['bias'], 3, True)}</td>
         <td class="mono">{num(abs(float(b['corr'])), 2) if b['corr'] is not None else "—"}</td>
-        <td>{esc(b['status'])}</td><td class="muted">{esc(b['reason'])}</td></tr>"""
-        for b in d["board"])
+        <td>{esc(b['status'])}</td><td class="muted">{esc(b['reason'])}</td></tr>""")
+    board = "".join(board_rows)
+
+    def zdec(pair):
+        return 3 if pair.endswith("JPY") else 5
+
+    def zitem(it):
+        pair, zs, lv = it
+        note = f' <span class="muted">· {esc(lv.get("note", ""))}</span>' if lv.get("note") else ""
+        return f'<b>{esc(pair)}</b> {esc(zs["side"])} {num(zs["lo"], zdec(pair))}–{num(zs["hi"], zdec(pair))}{note}'
+
+    if hits:
+        zone_banner = ('<div class="zone-alert hit"><b>ถึงโซนที่รอแล้ว:</b> '
+                       + ' &nbsp;·&nbsp; '.join(zitem(it) for it in hits) + '</div>')
+    elif nears:
+        zone_banner = ('<div class="zone-alert near"><b>ใกล้โซน:</b> '
+                       + ' &nbsp;·&nbsp; '.join(zitem(it) for it in nears) + '</div>')
+    elif lv_pairs:
+        zone_banner = ('<div class="zone-alert far">ยังไม่มีคู่ไหนเข้าใกล้โซนที่รอ — '
+                       f'ระดับอัปเดต {esc(lv_all.get("updated") or "—")}</div>')
+    else:
+        zone_banner = ""
 
     fund = "".join(
         f"""<tr><td><b>{esc(f['name'])}</b></td><td class="mono">{num(f['index'], 0)}</td>
@@ -548,9 +700,11 @@ def build(d):
 
 <section id="board">
   <h2 class="sec">กระดานเลือกคู่เทรด TOP 10</h2>
+  {zone_banner}
   <div class="scroll"><table class="tbl board">
-    <thead><tr><th>#</th><th>Pair</th><th>Verdict</th><th>ทิศ</th><th>Flow 1W</th><th>%Bias</th><th>|Corr|</th><th>สถานะ</th><th>เหตุผล</th></tr></thead>
+    <thead><tr><th>#</th><th>Pair</th><th>ราคาติ๊กเกอร์</th><th>Verdict</th><th>ทิศ</th><th>รอที่ราคา</th><th>Flow 1W</th><th>%Bias</th><th>|Corr|</th><th>สถานะ</th><th>เหตุผล</th></tr></thead>
     <tbody>{board}</tbody></table></div>
+  <p class="muted small">ราคาติ๊กเกอร์ = ปิดล่าสุดจาก Yahoo (คู่ <span class="mono">=X</span> · ถ้าดึงไม่ได้ใช้ cross จาก <span class="mono">daily_close.csv</span>) · รอที่ราคา = โซนราคาที่ Qoder อ่านกราฟแล้วบันทึกใน <span class="mono">data/pair_levels.json</span> (อยู่ห่างจากโซน ≤ {near_pct}% = ใกล้โซน · ไฟกระพริบ = ราคาอยู่ในโซน) — สถานะเทียบกับราคาล่าสุดตอน build</p>
   <p class="muted small">{esc(d['guard'])}</p>
 </section>
 
@@ -689,6 +843,23 @@ section{margin:0 0 calc(26px*var(--site-space,1))}
 .tbl td{padding:7px 9px;border-bottom:1px solid #131d28;vertical-align:top}
 .tbl tr:last-child td{border-bottom:none}
 .tbl.tbl tbody tr:hover{background:#101821}
+.tbl.board{min-width:1120px}
+.tbl.board td:nth-child(5){white-space:nowrap}
+.tbl.board .zone-cell{min-width:190px}
+.px{font-size:calc(13.5px*var(--site-type,1));font-weight:700}
+.zone{white-space:nowrap;font-weight:700}
+.zone-chip{display:inline-block;font-size:calc(10.5px*var(--site-type,1));border-radius:999px;padding:1px 7px;margin-left:5px;white-space:nowrap;font-family:var(--site-font);font-weight:400;vertical-align:1px}
+.zone-chip.hit{color:#0b1016;background:var(--gold);border:1px solid var(--gold);animation:zblink .8s steps(2,end) infinite}
+.zone-chip.near{color:#ffe9b8;background:#382a09;border:1px solid #7d6120;animation:zblink 1.6s steps(2,end) infinite}
+.zone-chip.far{color:var(--site-muted);background:#121b26;border:1px solid var(--site-border)}
+@keyframes zblink{0%,100%{opacity:1}50%{opacity:.25}}
+@keyframes zpulse{0%,100%{opacity:1}50%{opacity:.55}}
+.zone-alert{border:1px solid var(--site-border);border-radius:10px;padding:9px 12px;margin:0 0 10px;font-size:calc(13px*var(--site-type,1));background:#101822}
+.zone-alert.hit{border-color:var(--gold);background:#2a2110;color:#ffe9b8;animation:zpulse 1s ease-in-out infinite}
+.zone-alert.near{border-color:#7d6120;background:#1c1710;color:#ffe9b8}
+.zone-alert.far{color:var(--site-muted)}
+.hit-row td{background:rgba(212,169,78,.07)}
+@media(prefers-reduced-motion:reduce){.zone-chip.hit,.zone-chip.near,.zone-alert.hit{animation:none}}
 .tbl.ia{min-width:1080px}
 .tbl.flow{min-width:680px}
 .tbl.flow td:last-child{min-width:210px}
@@ -726,6 +897,7 @@ footer p{margin:2px 0}
 if __name__ == "__main__":
     DIST.mkdir(parents=True, exist_ok=True)
     data = load()
+    apply_pair_quotes(data)
     data["charts"] = render_charts()
     (DIST / "styles.css").write_text(CSS, encoding="utf-8")
     (DIST / "index.html").write_text(build(data), encoding="utf-8")
