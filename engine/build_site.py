@@ -81,10 +81,10 @@ def pair_quote(pair, row):
     return a / b
 
 
-def fetch_pair_quote(pair):
-    """Last daily-bar close from Yahoo for FX pair (e.g. AUDNZD=X) -> (last, prev)."""
+def fetch_yahoo_last(yh_sym):
+    """Last + previous daily close from Yahoo chart API -> (last, prev)."""
     url = ("https://query1.finance.yahoo.com/v8/finance/chart/"
-           f"{urllib.parse.quote(pair + '=X')}?interval=1d&range=5d")
+           f"{urllib.parse.quote(yh_sym)}?interval=1d&range=5d")
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         res = json.load(urllib.request.urlopen(req, timeout=25))["chart"]["result"][0]
@@ -92,8 +92,13 @@ def fetch_pair_quote(pair):
         if cl:
             return cl[-1], (cl[-2] if len(cl) >= 2 else None)
     except Exception as e:
-        print("quote fail", pair, e)
+        print("quote fail", yh_sym, e)
     return None, None
+
+
+def fetch_pair_quote(pair):
+    """Last daily-bar close from Yahoo for FX pair (e.g. AUDNZD=X) -> (last, prev)."""
+    return fetch_yahoo_last(pair + "=X")
 
 
 def apply_pair_quotes(d):
@@ -112,6 +117,52 @@ def apply_pair_quotes(d):
             b["px_src"] = "yahoo"
         else:
             b["px_src"] = "cross"
+
+
+def apply_asset_quotes(d):
+    q = {}
+    fut, pfut = fetch_yahoo_last("GC=F")
+    if fut:
+        spot = None
+        try:
+            req = urllib.request.Request("https://api.gold-api.com/price/XAU",
+                                         headers={"User-Agent": "Mozilla/5.0"})
+            spot = float(json.load(urllib.request.urlopen(req, timeout=20))["price"])
+        except Exception as e:
+            print("spot fail", e)
+        if spot and spot > 0 and abs(fut - spot) < 0.05 * fut:
+            basis = fut - spot
+            prev = (pfut - basis) if pfut else None
+            q["XAU"] = dict(px=spot, chg=((spot / prev - 1) * 100) if prev else None, code="สปอต")
+        else:
+            q["XAU"] = dict(px=fut, chg=((fut / pfut - 1) * 100) if pfut else None, code="GC=F")
+    nq, pnq = fetch_yahoo_last("NQ=F")
+    if nq:
+        q["NQ100"] = dict(px=nq, chg=((nq / pnq - 1) * 100) if pnq else None, code="NQ=F")
+    for key in ("XAU", "NQ100"):
+        if key not in q:
+            p = d["prices"].get(key) or {}
+            q[key] = dict(px=p.get("price"), chg=p.get("chg"), code=p.get("code", ""))
+    d["asset_q"] = q
+
+
+def zone_alert_html(hits, nears, any_lv, updated, dec_fn, noun="คู่"):
+    def item(it):
+        key, zs, lv = it
+        note = f' <span class="muted">· {esc(lv.get("note", ""))}</span>' if lv.get("note") else ""
+        return (f'<b>{esc(key)}</b> {esc(zs["side"])} {num(zs["lo"], dec_fn(key))}–'
+                f'{num(zs["hi"], dec_fn(key))}{note}')
+
+    if hits:
+        return ('<div class="zone-alert hit"><b>ถึงโซนที่รอแล้ว:</b> '
+                + ' &nbsp;·&nbsp; '.join(item(it) for it in hits) + '</div>')
+    if nears:
+        return ('<div class="zone-alert near"><b>ใกล้โซน:</b> '
+                + ' &nbsp;·&nbsp; '.join(item(it) for it in nears) + '</div>')
+    if any_lv:
+        return ('<div class="zone-alert far">'
+                f'ยังไม่มี{noun}ไหนเข้าใกล้โซนที่รอ — ระดับอัปเดต {esc(updated or "—")}</div>')
+    return ""
 
 
 def load_levels():
@@ -580,22 +631,56 @@ def build(d):
     def zdec(pair):
         return 3 if pair.endswith("JPY") else 5
 
-    def zitem(it):
-        pair, zs, lv = it
-        note = f' <span class="muted">· {esc(lv.get("note", ""))}</span>' if lv.get("note") else ""
-        return f'<b>{esc(pair)}</b> {esc(zs["side"])} {num(zs["lo"], zdec(pair))}–{num(zs["hi"], zdec(pair))}{note}'
+    zone_banner = zone_alert_html(hits, nears, bool(lv_pairs), lv_all.get("updated"), zdec, "คู่")
 
-    if hits:
-        zone_banner = ('<div class="zone-alert hit"><b>ถึงโซนที่รอแล้ว:</b> '
-                       + ' &nbsp;·&nbsp; '.join(zitem(it) for it in hits) + '</div>')
-    elif nears:
-        zone_banner = ('<div class="zone-alert near"><b>ใกล้โซน:</b> '
-                       + ' &nbsp;·&nbsp; '.join(zitem(it) for it in nears) + '</div>')
-    elif lv_pairs:
-        zone_banner = ('<div class="zone-alert far">ยังไม่มีคู่ไหนเข้าใกล้โซนที่รอ — '
-                       f'ระดับอัปเดต {esc(lv_all.get("updated") or "—")}</div>')
-    else:
-        zone_banner = ""
+    az_hits, az_nears, az_rows = [], [], []
+    for key, label in (("XAU", "ทองคำ"), ("NQ100", "Nasdaq")):
+        q = (d.get("asset_q") or {}).get(key) or {}
+        px, ch = q.get("px"), q.get("chg")
+        lv = lv_pairs.get(key)
+        zs = zone_state(px, lv, near_pct)
+        dec = 1 if key == "NQ100" else 2
+        if px is not None:
+            ccls = "up" if (ch or 0) > 0 else ("down" if (ch or 0) < 0 else "muted")
+            carrow = "▲" if (ch or 0) > 0 else ("▼" if (ch or 0) < 0 else "=")
+            px_html = (f'<span class="px mono">{num(px, dec)}</span> '
+                       f'<span class="muted small">{esc(q.get("code", ""))}</span>'
+                       f'<div class="small {ccls}">{carrow} {pct(ch, 2)}</div>')
+        else:
+            px_html = '<span class="muted">—</span>'
+        if zs:
+            lbl_map = {"hit": "ถึงโซน", "near": "ใกล้โซน", "far": "รอ"}
+            if zs["state"] == "hit":
+                sub = '<div class="small muted">ราคาอยู่ในโซน</div>'
+                az_hits.append((key, zs, lv))
+            else:
+                side_txt = "ต่ำกว่าโซน" if zs["where"] == "below" else "สูงกว่าโซน"
+                sub = f'<div class="small muted">{side_txt} · ห่าง {zs["gap"]:.2f}%</div>'
+                if zs["state"] == "near":
+                    az_nears.append((key, zs, lv))
+            tf = f' <span class="muted small">{esc(lv.get("tf", ""))}</span>' if lv.get("tf") else ""
+            zone_html = (f'<div class="zone mono">{num(zs["lo"], dec)}–{num(zs["hi"], dec)}'
+                         f'<span class="zone-chip {zs["state"]}">{lbl_map[zs["state"]]}</span>{tf}</div>{sub}')
+            note_html = f'<div class="small">{esc(lv.get("note", ""))}</div>' if lv.get("note") else "—"
+            row_cls = "hit-row" if zs["state"] == "hit" else ""
+        else:
+            zone_html = '<span class="muted">—</span><div class="small muted">ยังไม่ระบุโซน</div>'
+            note_html = '<span class="muted">—</span>'
+            row_cls = ""
+        az_rows.append(
+            f"""<tr class="{row_cls}"><td><b>{esc(label)}</b> <span class="muted small">{esc(key)}</span></td>
+        <td>{px_html}</td><td class="zone-cell">{zone_html}</td><td class="small muted">{note_html}</td></tr>""")
+    az_dec = lambda k: 1 if k == "NQ100" else 2  # noqa: E731
+    az_banner = zone_alert_html(az_hits, az_nears, any(lv_pairs.get(k) for k in ("XAU", "NQ100")),
+                                lv_all.get("updated"), az_dec, "สินทรัพย์")
+    az_table = f"""<article class="panel plan plan-zones">
+      <h2>โซนรอทองคำ &amp; NQ — ราคาติ๊กเกอร์ + รอที่ราคา</h2>
+      {az_banner}
+      <div class="scroll"><table class="tbl azone">
+        <thead><tr><th>สินทรัพย์</th><th>ราคาติ๊กเกอร์</th><th>รอที่ราคา</th><th>เงื่อนไขยืนยัน / ยกเลิก</th></tr></thead>
+        <tbody>{''.join(az_rows)}</tbody></table></div>
+      <p class="muted small" style="margin:8px 0 0">ราคา XAU = สปอต (gold-api) · NQ = NQ=F (Yahoo) · โซนเก็บใน <span class="mono">data/pair_levels.json</span> (คีย์ XAU / NQ100) · อยู่ในโซน = กระพริบ "ถึงโซน" · ห่าง ≤ {near_pct}% = ใกล้โซน · เทียบกับราคาปิดล่าสุดตอน build</p>
+    </article>"""
 
     fund = "".join(
         f"""<tr><td><b>{esc(f['name'])}</b></td><td class="mono">{num(f['index'], 0)}</td>
@@ -679,6 +764,7 @@ def build(d):
 <section id="plans" class="grid2">
 {plan_html(d['plans']['xau'], 'xau')}
 {plan_html(d['plans']['nq'], 'nq')}
+{az_table}
 </section>
 
 <section id="cotidx">
@@ -797,6 +883,9 @@ section{margin:0 0 calc(26px*var(--site-space,1))}
 .grid2>*{min-width:0}
 @media(max-width:900px){.grid2{grid-template-columns:1fr}}
 .plan h2{color:var(--gold);font-size:calc(16px*var(--site-type,1))}
+.plan-zones{grid-column:1/-1}
+.tbl.azone{min-width:760px}
+.tbl.azone .zone-cell{min-width:180px}
 .plan .lead{margin:0 0 6px;font-size:calc(13px*var(--site-type,1));color:var(--site-fg);background:#101822;border:1px solid var(--site-border);border-radius:8px;padding:8px 10px}
 .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}
 .card{background:var(--site-surface);border:1px solid var(--site-border);border-radius:var(--site-radius);padding:12px}
@@ -898,6 +987,7 @@ if __name__ == "__main__":
     DIST.mkdir(parents=True, exist_ok=True)
     data = load()
     apply_pair_quotes(data)
+    apply_asset_quotes(data)
     data["charts"] = render_charts()
     (DIST / "styles.css").write_text(CSS, encoding="utf-8")
     (DIST / "index.html").write_text(build(data), encoding="utf-8")
