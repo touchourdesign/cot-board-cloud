@@ -534,7 +534,7 @@ def build(d):
   <h2 class="sec">กราฟ Elliott Wave (count โดย Qoder + แท่งเทียนอัตโนมัติ)</h2>
   <div class="ew-list">{ew_panels}</div>
   <div class="charts">{charts}</div>
-  <p class="muted small">แท่งเทียน/ราคาอัปเดตอัตโนมัติจาก Yahoo ทุกวัน · ป้ายเวฟ โซนเป้า และเส้นทริกเกอร์ = count ที่ Qoder ตรวจด้วยตา เก็บใน <span class="mono">data/ew_count.json</span> (อัปเดตเมื่อโครงสร้างเปลี่ยน) · บรรทัดสถานะคำนวณใหม่จากราคาล่าสุดอัตโนมัติ · กราฟที่ไม่มี count แสดง ZigZag+Fib อัตโนมัติ · ทองคำแสดงเป็นสปอต (ฟิวเจอร์ส − basis)</p>
+  <p class="muted small">แท่งเทียน/ราคาอัปเดตอัตโนมัติจาก Yahoo ทุกวัน · ป้ายเวฟ โซนเป้า และเส้นทริกเกอร์ = count ที่ Qoder ตรวจด้วยตา เก็บใน <span class="mono">data/ew_count.json</span> (อัปเดตเมื่อโครงสร้างเปลี่ยน) · บรรทัดสถานะคำนวณใหม่จากราคาล่าสุดอัตโนมัติ · กราฟที่ไม่มี count แสดง ZigZag+Fib อัตโนมัติ · ทองคำแสดงเป็นสปอต (ฟิวเจอร์ส – basis)</p>
 </section>
 
 <footer>

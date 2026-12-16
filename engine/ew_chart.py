@@ -347,7 +347,7 @@ def render(sym_key, tf, out_path=None, ew=None):
             ax.set_xticklabels([_axis_date(bars[i]) for i in range(0, n, step)])
         ax.yaxis.tick_right()
 
-        spot_txt = f" · สปอต = ฟิวเจอร์ส − {basis:.1f}" if basis else ""
+        spot_txt = f" · สปอต = ฟิวเจอร์ส – {basis:.1f}" if basis else ""
         title = f"{inst['label']} — {tf}"
         if ew:
             sub = (f"ล่าสุด {fmt(last['c'])} ({_axis_date(last)} {last_d.year + 543}) · {n} บาร์"
