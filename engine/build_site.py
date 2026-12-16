@@ -2,6 +2,8 @@
 """Build static COT board site (public/index.html + charts) from repo data."""
 import csv
 import html
+import json
+import re
 import sys
 import datetime
 from pathlib import Path
@@ -14,6 +16,7 @@ DIST = ROOT / "public"
 CHARTS = DIST / "charts"
 WB = ROOT / "data" / "COT_DATA.xlsx"
 CSV = ROOT / "data" / "daily_close.csv"
+EW_FILE = ROOT / "data" / "ew_count.json"
 TH_MON = ["", "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."]
 
 THAI = {"USD": "ดอลลาร์", "EUR": "ยูโร", "GBP": "ปอนด์", "CAD": "แคนาดา", "AUD": "ออสซี่",
@@ -247,9 +250,38 @@ def load():
     return d
 
 
+def ew_fill(text, meta):
+    basis = meta.get("basis") or 0.0
+    return re.sub(r"\{([0-9]+(?:\.[0-9]+)?)\}",
+                  lambda m: f"{float(m.group(1)) - basis:,.1f}", text or "")
+
+
+def ew_status(ew, meta):
+    last = meta.get("last_fut")
+    for chk in ew.get("checks", []):
+        if last is None:
+            break
+        px, op = chk["px"], chk.get("op")
+        ok = {"gt": last > px, "gte": last >= px, "lt": last < px, "lte": last <= px}.get(op)
+        if ok:
+            return chk.get("cls", "neutral"), chk.get("label", ""), ew_fill(chk.get("text", ""), meta)
+    d = ew.get("default_status") or {}
+    return d.get("cls", "neutral"), d.get("label", ""), ew_fill(d.get("text", ""), meta)
+
+
+def load_ew():
+    if EW_FILE.exists():
+        try:
+            return json.loads(EW_FILE.read_text(encoding="utf-8")).get("entries", {})
+        except Exception as e:
+            print("ew_count load fail", e)
+    return {}
+
+
 def render_charts():
     sys.path.insert(0, str(HERE))
     import ew_chart
+    ew_all = load_ew()
     jobs = [("GC", "W1", "GC_W1.png", "ทองคำ GC — W1"),
             ("GC", "D1", "GC_D1.png", "ทองคำ GC — D1"),
             ("GC", "H1", "GC_H1.png", "ทองคำ GC — H1"),
@@ -257,10 +289,19 @@ def render_charts():
     out = []
     CHARTS.mkdir(parents=True, exist_ok=True)
     for sym, tf, fname, cap in jobs:
+        ew = ew_all.get(f"{sym}:{tf}")
         try:
-            res = ew_chart.render(sym, tf, CHARTS / fname)
-            out.append(dict(file=f"charts/{fname}", cap=cap, meta=res))
-            print("chart ok", fname, res["last"], res["last_date"])
+            res = ew_chart.render(sym, tf, CHARTS / fname, ew=ew)
+            item = dict(file=f"charts/{fname}", cap=cap, meta=res)
+            if ew:
+                cls, label, text = ew_status(ew, res)
+                item["ew"] = dict(updated=ew.get("updated", ""), title=ew.get("title", cap),
+                                  headline=ew_fill(ew.get("headline", ""), res),
+                                  bullets=[ew_fill(b, res) for b in ew.get("bullets", [])],
+                                  panel=bool(ew.get("panel", True)),
+                                  status_cls=cls, status_label=label, status_text=text)
+            out.append(item)
+            print("chart ok", fname, res["last"], res["last_date"], "ew" if ew else "")
         except Exception as e:
             print("chart fail", fname, e)
     return out
@@ -382,6 +423,16 @@ def build(d):
         <figcaption>{esc(c['cap'])} · ปิด {esc(c['meta']['last_date'])}</figcaption></figure>"""
         for c in d["charts"])
 
+    ew_panels = "".join(
+        f"""<article class="panel ew-panel">
+        <div class="ew-head"><h3>{esc(c['ew']['title'])}</h3>{chip(c['ew']['status_label'], c['ew']['status_cls'])}</div>
+        <p class="ew-lead">{esc(c['ew']['headline'])}</p>
+        <ul class="ew-b">{''.join(f'<li>{esc(b)}</li>' for b in c['ew']['bullets'])}</ul>
+        <p class="ew-status"><b>{esc(c['ew']['status_label'])}:</b> {esc(c['ew']['status_text'])}</p>
+        <p class="small muted" style="margin:0">count อัปเดต {esc(c['ew']['updated'])} โดย Qoder · บรรทัดสถานะคำนวณใหม่จากราคาล่าสุดอัตโนมัติทุกครั้งที่ build</p>
+        </article>"""
+        for c in d["charts"] if c.get("ew") and c["ew"].get("panel"))
+
     flow = "".join(
         f"""<tr><td><b>{esc(f['sym'])}</b></td><td>{chip(f['flag'], f['cls'])}</td>
         <td class="mono">{num(f['d_oi'], 0, True)} <span class="muted small">({pct(f['d_oi_pct'], 2)})</span></td>
@@ -480,9 +531,10 @@ def build(d):
 </section>
 
 <section id="charts">
-  <h2 class="sec">กราฟ Elliott Wave (ZigZag + Fib อัตโนมัติ)</h2>
+  <h2 class="sec">กราฟ Elliott Wave (count โดย Qoder + แท่งเทียนอัตโนมัติ)</h2>
+  <div class="ew-list">{ew_panels}</div>
   <div class="charts">{charts}</div>
-  <p class="muted small">กราฟสร้างจาก Yahoo ณ เวลาที่ snapshot — wave count ยังเป็นการอ่านของคน (ปรึกษาได้ใน Qoder)</p>
+  <p class="muted small">แท่งเทียน/ราคาอัปเดตอัตโนมัติจาก Yahoo ทุกวัน · ป้ายเวฟ โซนเป้า และเส้นทริกเกอร์ = count ที่ Qoder ตรวจด้วยตา เก็บใน <span class="mono">data/ew_count.json</span> (อัปเดตเมื่อโครงสร้างเปลี่ยน) · บรรทัดสถานะคำนวณใหม่จากราคาล่าสุดอัตโนมัติ · กราฟที่ไม่มี count แสดง ZigZag+Fib อัตโนมัติ · ทองคำแสดงเป็นสปอต (ฟิวเจอร์ส − basis)</p>
 </section>
 
 <footer>
@@ -576,6 +628,13 @@ summary{cursor:pointer;color:var(--blue);font-size:calc(12.5px*var(--site-type,1
 .verdict-box{background:#1a1710;border:1px solid #4d3f1d;border-radius:8px;padding:9px 11px;margin:12px 0 6px;font-weight:600;font-size:calc(13px*var(--site-type,1))}
 .charts{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 @media(max-width:900px){.charts{grid-template-columns:1fr}}
+.ew-list{display:grid;gap:12px;margin-bottom:12px}
+.ew-head{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.ew-head h3{margin:0;font-size:calc(15px*var(--site-type,1));color:var(--gold);text-transform:none;letter-spacing:0}
+.ew-lead{margin:8px 0;font-size:calc(13px*var(--site-type,1));color:var(--site-fg);background:#101822;border:1px solid var(--site-border);border-radius:8px;padding:8px 10px}
+.ew-b{margin:0 0 8px;padding-left:18px;font-size:calc(12.5px*var(--site-type,1))}
+.ew-b li{margin:3px 0}
+.ew-status{background:#101821;border:1px solid var(--site-border);border-left:3px solid var(--site-accent);border-radius:8px;padding:8px 10px;margin:0 0 6px;font-size:calc(12.5px*var(--site-type,1))}
 .chart{margin:0;background:var(--site-surface);border:1px solid var(--site-border);border-radius:var(--site-radius);overflow:hidden}
 .chart img{display:block;width:100%;height:auto}
 .chart figcaption{padding:8px 10px;font-size:calc(12px*var(--site-type,1));color:var(--site-muted);border-top:1px solid var(--site-border)}
