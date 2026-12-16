@@ -76,9 +76,9 @@ def main():
     for day in sorted(g):
         if day <= last_date:
             continue
-        # Yahoo futures daily bar for day D stays "forming" (close None / partial)
-        # until 05:00 UTC on D+1; only append once it has rolled.
-        if now < dt.datetime.combine(day + dt.timedelta(days=1), dt.time(5, 5), tzinfo=dt.timezone.utc):
+        # Futures day D closes at 22:00 UTC (CME halt; price frozen until 23:00)
+        # — append once the bar has settled, but not before 22:05 UTC on D.
+        if now < dt.datetime.combine(day, dt.time(22, 5), tzinfo=dt.timezone.utc):
             print("forming bar, skip", day)
             continue
         if not all(day in px[k] for k in YMAP):
