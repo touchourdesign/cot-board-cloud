@@ -71,9 +71,15 @@ def main():
     px = {k: series[s][0] for k, s in YMAP.items()}
     vx = {k: series[s][1] for k, s in VYMAP.items()}
     g = px["XAU"]
+    now = dt.datetime.now(dt.timezone.utc)
     added = 0
     for day in sorted(g):
         if day <= last_date:
+            continue
+        # Yahoo futures daily bar for day D stays "forming" (close None / partial)
+        # until 05:00 UTC on D+1; only append once it has rolled.
+        if now < dt.datetime.combine(day + dt.timedelta(days=1), dt.time(5, 5), tzinfo=dt.timezone.utc):
+            print("forming bar, skip", day)
             continue
         if not all(day in px[k] for k in YMAP):
             continue

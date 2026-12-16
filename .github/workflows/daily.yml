@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: "20 0 * * *"   # 07:20 Thai time
+    - cron: "45 5 * * *"   # 12:45 Thai time (futures daily bar rolls at 05:00 UTC)
   workflow_dispatch:
 
 permissions:
