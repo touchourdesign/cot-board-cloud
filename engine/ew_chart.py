@@ -44,7 +44,9 @@ SPOT_URL = "https://api.gold-api.com/price/XAU"
 
 BG, PANEL, GRID = "#0b1016", "#0e141c", "#1d2836"
 TEXT, MUT, DIM = "#d7e1ef", "#8fa3bb", "#5d6f84"
-UP, DN, GOLD, ORG, BLU = "#e5534b", "#2ea36b", "#d4a94e", "#e08a3c", "#5aa7d8"
+RED, GREEN = "#e5534b", "#2ea36b"
+UP, DN = GREEN, RED  # ขึ้นเขียว ลงแดง (มาตรฐานไทย)
+GOLD, ORG, BLU = "#d4a94e", "#e08a3c", "#5aa7d8"
 
 _RENDER_LOCK = threading.Lock()
 
@@ -234,7 +236,7 @@ def render(sym_key, tf, out_path=None, ew=None):
             return bi if bi is not None and best <= lim else None
 
         if ew:
-            zcol = {"gold": GOLD, "blu": BLU, "cred": UP, "org": ORG}
+            zcol = {"gold": GOLD, "blu": BLU, "cred": RED, "org": ORG}
             for z in ew.get("zones", []):
                 zlo, zhi = z["lo"] - basis, z["hi"] - basis
                 col = zcol.get(z.get("color", "gold"), GOLD)
@@ -245,7 +247,7 @@ def render(sym_key, tf, out_path=None, ew=None):
                 margin.append(((zlo + zhi) / 2, f"{z.get('tag', 'โซน')} {fmt(zlo)}–{fmt(zhi)}", col))
             for ln in ew.get("lines", []):
                 yy = ln["px"] - basis
-                col = zcol.get(ln.get("color", "cred"), UP)
+                col = zcol.get(ln.get("color", "cred"), RED)
                 i0 = idx_of(ln["from"]) if ln.get("from") else 0
                 ax.plot([i0 or 0, n + ext - 2], [yy, yy], color=col, lw=1.0,
                         ls=(0, (5, 3)), alpha=0.85, zorder=3)
@@ -255,8 +257,8 @@ def render(sym_key, tf, out_path=None, ew=None):
                 i0 = idx_of(pj["from"])
                 if i0 is not None:
                     ax.plot([i0, n + 1.2], [pj["px"] - basis, pj["to"] - basis],
-                            color=UP, lw=1.3, ls=(0, (5, 3)), alpha=0.8, zorder=4)
-                    ax.scatter([n + 1.2], [pj["to"] - basis], marker="v", s=44, color=UP, zorder=6)
+                            color=RED, lw=1.3, ls=(0, (5, 3)), alpha=0.8, zorder=4)
+                    ax.scatter([n + 1.2], [pj["to"] - basis], marker="v", s=44, color=RED, zorder=6)
             deg_st = {"major": (GOLD, 9.6, "bold"), "mid": (TEXT, 8.3, "normal"),
                       "minor": (BLU, 7.8, "normal")}
             pts = []

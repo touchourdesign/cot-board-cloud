@@ -553,7 +553,7 @@ CSS = """
   --site-surface:#0e141c; --site-muted:#8fa3bb; --site-border:#1d2836;
   --site-font:"Leelawadee UI","Noto Sans Thai","IBM Plex Sans Thai",Tahoma,system-ui,sans-serif;
   --site-radius:14px;
-  --up:#e5534b; --down:#2ea36b; --gold:#d4a94e; --blue:#5aa7d8;
+  --up:#2ea36b; --down:#e5534b; --gold:#d4a94e; --blue:#5aa7d8;
 }
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
@@ -598,8 +598,8 @@ section{margin:0 0 calc(26px*var(--site-space,1))}
 .kv div{display:flex;justify-content:space-between;border-bottom:1px dashed #16202c;padding:2px 0}
 .kv dt{color:var(--site-muted);margin:0} .kv dd{margin:0;font-variant-numeric:tabular-nums}
 .chip{display:inline-block;font-size:calc(10.5px*var(--site-type,1));border-radius:999px;padding:2px 8px;border:1px solid var(--site-border);white-space:nowrap}
-.chip.up{color:#ffd7d3;background:#3a1512;border-color:#7d2a24}
-.chip.down{color:#d2f5e2;background:#0f2c1f;border-color:#2a6347}
+.chip.up{color:#d2f5e2;background:#0f2c1f;border-color:#2a6347}
+.chip.down{color:#ffd7d3;background:#3a1512;border-color:#7d2a24}
 .chip.warn{color:#ffe9b8;background:#382a09;border-color:#7d6120}
 .chip.neutral{color:var(--site-muted);background:#121b26}
 .scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--site-border);border-radius:10px}
