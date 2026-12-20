@@ -39,7 +39,7 @@ data/daily_close.csv    ราคาปิดรายวัน (ต้นทา
 engine/daily.py         ต่อราคารายวัน
 engine/weekly_update.py ใส่ COT สัปดาห์ใหม่ (openpyxl)
 engine/recalc.py        คำนวณสูตรทั้งเล่มด้วย LibreOffice
-engine/ew_chart.py      วาดกราฟ Elliott Wave 4 รูป
+engine/ew_chart.py      วาดกราฟราคา + ZigZag/Fib 4 รูป (อัตโนมัติ)
 engine/build_site.py    สร้างหน้าเว็บลง public/
 ```
 

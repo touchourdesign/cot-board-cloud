@@ -3,7 +3,6 @@
 import csv
 import html
 import json
-import re
 import sys
 import urllib.parse
 import urllib.request
@@ -19,8 +18,6 @@ DIST = ROOT / "public"
 CHARTS = DIST / "charts"
 WB = ROOT / "data" / "COT_DATA.xlsx"
 CSV = ROOT / "data" / "daily_close.csv"
-EW_FILE = ROOT / "data" / "ew_count.json"
-LEVELS_FILE = ROOT / "data" / "pair_levels.json"
 TH_MON = ["", "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."]
 
 THAI = {"USD": "ดอลลาร์", "EUR": "ยูโร", "GBP": "ปอนด์", "CAD": "แคนาดา", "AUD": "ออสซี่",
@@ -144,52 +141,6 @@ def apply_asset_quotes(d):
             p = d["prices"].get(key) or {}
             q[key] = dict(px=p.get("price"), chg=p.get("chg"), code=p.get("code", ""))
     d["asset_q"] = q
-
-
-def zone_alert_html(hits, nears, any_lv, updated, dec_fn, noun="คู่"):
-    def item(it):
-        key, zs, lv = it
-        note = f' <span class="muted">· {esc(lv.get("note", ""))}</span>' if lv.get("note") else ""
-        return (f'<b>{esc(key)}</b> {esc(zs["side"])} {num(zs["lo"], dec_fn(key))}–'
-                f'{num(zs["hi"], dec_fn(key))}{note}')
-
-    if hits:
-        return ('<div class="zone-alert hit"><b>ถึงโซนที่รอแล้ว:</b> '
-                + ' &nbsp;·&nbsp; '.join(item(it) for it in hits) + '</div>')
-    if nears:
-        return ('<div class="zone-alert near"><b>ใกล้โซน:</b> '
-                + ' &nbsp;·&nbsp; '.join(item(it) for it in nears) + '</div>')
-    if any_lv:
-        return ('<div class="zone-alert far">'
-                f'ยังไม่มี{noun}ไหนเข้าใกล้โซนที่รอ — ระดับอัปเดต {esc(updated or "—")}</div>')
-    return ""
-
-
-def load_levels():
-    if LEVELS_FILE.exists():
-        try:
-            return json.loads(LEVELS_FILE.read_text(encoding="utf-8"))
-        except Exception as e:
-            print("pair_levels load fail", e)
-    return {}
-
-
-def zone_state(px, lv, near_pct):
-    if not lv or px is None:
-        return None
-    try:
-        lo, hi = float(lv.get("lo")), float(lv.get("hi"))
-    except Exception:
-        return None
-    if lo > hi:
-        lo, hi = hi, lo
-    side = str(lv.get("side", "")).upper()
-    if lo <= px <= hi:
-        return dict(state="hit", lo=lo, hi=hi, side=side, gap=0.0, where="in")
-    gap = (lo - px) if px < lo else (px - hi)
-    pctd = gap / px * 100 if px else None
-    st = "near" if (pctd is not None and pctd <= near_pct) else "far"
-    return dict(state=st, lo=lo, hi=hi, side=side, gap=pctd, where=("below" if px < lo else "above"))
 
 
 def load_csv():
@@ -316,7 +267,6 @@ def load():
         p1 = pair_quote(b["pair"], rows[-2]) if len(rows) >= 2 else None
         b["px"] = p2
         b["px_chg"] = ((p2 / p1 - 1) * 100) if (p2 and p1) else None
-    d["levels"] = load_levels()
     d["fund"] = []
     for r in range(33, 38):
         row = [dash.cell(r, c).value for c in range(1, 7)]
@@ -334,8 +284,7 @@ def load():
                                commz=row[6], d4w=row[7], d13w=row[8], mom=row[9],
                                status=row[10], meaning=row[11]))
 
-    cor = w["Correlation"]
-    th = (cor["B182"].value, cor["D182"].value, cor["F182"].value)
+    th = (0.6, 0.4, 0.4)
 
     def verdict(v):
         if v is None:
@@ -346,19 +295,12 @@ def load():
 
     xs = [r["XAU"] for r in rows]
     ns = [r["NQ100"] for r in rows]
-    wb_val = {184: cor["B184"].value, 185: cor["B185"].value,
-              190: cor["B190"].value, 191: cor["B191"].value}
-    daily = {"Price 20D (daily)": 20, "Price 60D (daily)": 60,
-             "Price 120D (daily)": 120, "Price 250D (daily)": 250}
     d["corr"] = []
-    for r in range(184, 192):
-        label = cor.cell(r, 1).value
-        src = cor.cell(r, 3).value
-        if label in daily:
-            v = corr(rets(xs, daily[label]), rets(ns, daily[label]))
-        else:
-            v = wb_val.get(r)
-        d["corr"].append(dict(label=label, value=v, src=src, verdict=verdict(v)))
+    for label, nd in (("Price 46W (230 วัน)", 230), ("Price 12W (60 วัน)", 60),
+                      ("Price 20D (daily)", 20), ("Price 120D (daily)", 120),
+                      ("Price 250D (daily)", 250)):
+        v = corr(rets(xs, nd), rets(ns, nd))
+        d["corr"].append(dict(label=label, value=v, src="daily_close.csv", verdict=verdict(v)))
     v20 = d["corr"][2]["value"]
     v46 = d["corr"][0]["value"]
     if v20 is None or v46 is None:
@@ -366,65 +308,17 @@ def load():
     else:
         head = ("ไปด้วยกัน — ใช้ NQ ยืนยันจังหวะทองได้" if abs(v20) >= th[0] and v20 > 0
                 else "สวนทางชัด — ใช้เป็นตัวกรองกลับทาง" if abs(v20) >= th[0]
-                else "แยกทาง/อ่อน — อย่าใช้ NQ เป็นตัวยืนยัน เทรดตาม COT+EW")
+                else "แยกทาง/อ่อน — อย่าใช้ NQ เป็นตัวยืนยัน เทรดตาม COT")
         d["corr_summary"] = f"สรุป: {head} · เส้นฐาน 46W = {v46:.2f} · Δ20D−46W = {v20 - v46:+.2f}"
     d["corr_th"] = th
     d["flow"] = flow_stats(w, rows)
-
-    plans = {}
-    for name, key in (("XAU_Plan", "xau"), ("NQ_Plan", "nq")):
-        ws = w[name]
-        p = dict(title=ws["A1"].value, lead=ws["A2"].value, rows=[], alerts=[])
-        for r in range(6, 13):
-            p["rows"].append([ws.cell(r, c).value for c in range(1, 5)])
-        p["scen"] = []
-        for r in range(31, 34):
-            row = [ws.cell(r, c).value for c in range(1, 6)]
-            if row[0]:
-                p["scen"].append(dict(name=row[0], bias=row[1], trigger=row[2],
-                                      invalid=row[3], target=row[4]))
-        for r in range(37, 48):
-            row = [ws.cell(r, c).value for c in range(1, 4)]
-            if row[0] is not None:
-                p["alerts"].append(dict(price=row[0], kind=row[1], note=row[2]))
-        plans[key] = p
-    d["plans"] = plans
     w.close()
     return d
-
-
-def ew_fill(text, meta):
-    basis = meta.get("basis") or 0.0
-    return re.sub(r"\{([0-9]+(?:\.[0-9]+)?)\}",
-                  lambda m: f"{float(m.group(1)) - basis:,.1f}", text or "")
-
-
-def ew_status(ew, meta):
-    last = meta.get("last_fut")
-    for chk in ew.get("checks", []):
-        if last is None:
-            break
-        px, op = chk["px"], chk.get("op")
-        ok = {"gt": last > px, "gte": last >= px, "lt": last < px, "lte": last <= px}.get(op)
-        if ok:
-            return chk.get("cls", "neutral"), chk.get("label", ""), ew_fill(chk.get("text", ""), meta)
-    d = ew.get("default_status") or {}
-    return d.get("cls", "neutral"), d.get("label", ""), ew_fill(d.get("text", ""), meta)
-
-
-def load_ew():
-    if EW_FILE.exists():
-        try:
-            return json.loads(EW_FILE.read_text(encoding="utf-8")).get("entries", {})
-        except Exception as e:
-            print("ew_count load fail", e)
-    return {}
 
 
 def render_charts():
     sys.path.insert(0, str(HERE))
     import ew_chart
-    ew_all = load_ew()
     jobs = [("GC", "W1", "GC_W1.png", "ทองคำ GC — W1"),
             ("GC", "D1", "GC_D1.png", "ทองคำ GC — D1"),
             ("GC", "H1", "GC_H1.png", "ทองคำ GC — H1"),
@@ -432,19 +326,10 @@ def render_charts():
     out = []
     CHARTS.mkdir(parents=True, exist_ok=True)
     for sym, tf, fname, cap in jobs:
-        ew = ew_all.get(f"{sym}:{tf}")
         try:
-            res = ew_chart.render(sym, tf, CHARTS / fname, ew=ew)
-            item = dict(file=f"charts/{fname}", cap=cap, meta=res)
-            if ew:
-                cls, label, text = ew_status(ew, res)
-                item["ew"] = dict(updated=ew.get("updated", ""), title=ew.get("title", cap),
-                                  headline=ew_fill(ew.get("headline", ""), res),
-                                  bullets=[ew_fill(b, res) for b in ew.get("bullets", [])],
-                                  panel=bool(ew.get("panel", True)),
-                                  status_cls=cls, status_label=label, status_text=text)
-            out.append(item)
-            print("chart ok", fname, res["last"], res["last_date"], "ew" if ew else "")
+            res = ew_chart.render(sym, tf, CHARTS / fname)
+            out.append(dict(file=f"charts/{fname}", cap=cap, meta=res))
+            print("chart ok", fname, res["last"], res["last_date"])
         except Exception as e:
             print("chart fail", fname, e)
     return out
@@ -533,36 +418,6 @@ def idx_card_html(c):
     </article>"""
 
 
-def plan_html(p, key):
-    scen = "".join(
-        f"""<tr><td><b>{esc(s["name"])}</b></td><td>{chip(s["bias"], verdict_cls(s["bias"]))}</td>
-        <td>{esc(s["trigger"])}</td><td>{esc(s["invalid"])}</td><td>{esc(s["target"])}</td></tr>"""
-        for s in p["scen"])
-    alerts = "".join(
-        f"<tr><td class='mono'>{num(a['price'], 3) if isinstance(a['price'], (int, float)) else esc(a['price'])}"
-        f"</td><td>{esc(a['kind'])}</td><td>{esc(a['note'])}</td></tr>"
-        for a in p["alerts"])
-    rows = "".join(
-        f"<tr><td>{esc(r[0])}</td><td class='mono'>{esc(r[1])}</td><td class='mono'>{esc(r[2])}</td><td class='muted'>{esc(r[3])}</td></tr>"
-        for r in p["rows"] if r and r[0] and r[0] not in ("รายการ",))
-    lead = esc(p["lead"])
-    return f"""
-    <article class="panel plan">
-      <h2>{esc(p["title"])}</h2>
-      <p class="lead">{lead}</p>
-      <h3>Scenario + Trigger</h3>
-      <div class="scroll"><table class="tbl scen">
-        <thead><tr><th>Scenario</th><th>Bias</th><th>Trigger (ยืนยัน)</th><th>Invalidation</th><th>Target / หมายเหตุ</th></tr></thead>
-        <tbody>{scen}</tbody></table></div>
-      <details><summary>Alert levels (บน → ล่าง)</summary>
-        <div class="scroll"><table class="tbl"><thead><tr><th>ราคา</th><th>ประเภท</th><th>ความหมาย</th></tr></thead>
-        <tbody>{alerts}</tbody></table></div></details>
-      <details><summary>COT snapshot ของแผน</summary>
-        <div class="scroll"><table class="tbl"><thead><tr><th>รายการ</th><th>ค่า</th><th>Δ สัปดาห์</th><th>อ่านว่า</th></tr></thead>
-        <tbody>{rows}</tbody></table></div></details>
-    </article>"""
-
-
 def build(d):
     cards = "".join(card_html(c, d["prices"]) for c in d["cards"])
 
@@ -579,15 +434,9 @@ def build(d):
         parts.append(s)
     idx_sum = ("ตึงสุดขั้ว: " + "&nbsp; ·&nbsp; ".join(parts)) if parts else ""
 
-    lv_all = d.get("levels") or {}
-    near_pct = lv_all.get("near_pct") or 0.2
-    lv_pairs = lv_all.get("pairs") or {}
-    hits, nears = [], []
     board_rows = []
     for b in d["board"]:
         pair = str(b["pair"]).upper()
-        lv = lv_pairs.get(pair)
-        zs = zone_state(b.get("px"), lv, near_pct)
         dec = 3 if pair.endswith("JPY") else 5
         px, ch = b.get("px"), b.get("px_chg")
         if px is not None:
@@ -597,90 +446,15 @@ def build(d):
                        f'<div class="small {ccls}">{carrow} {pct(ch, 2)}</div>')
         else:
             px_html = '<span class="muted">—</span>'
-        if zs:
-            cls_map = {"hit": "hit", "near": "near", "far": "far"}
-            lbl_map = {"hit": "ถึงโซน", "near": "ใกล้โซน", "far": "รอ"}
-            if zs["state"] == "hit":
-                sub = '<div class="small muted">ราคาอยู่ในโซน</div>'
-                hits.append((pair, zs, lv))
-            else:
-                side_txt = "ต่ำกว่าโซน" if zs["where"] == "below" else "สูงกว่าโซน"
-                sub = f'<div class="small muted">{side_txt} · ห่าง {zs["gap"]:.2f}%</div>'
-                if zs["state"] == "near":
-                    nears.append((pair, zs, lv))
-            note = f'<div class="small muted">{esc(lv.get("note", ""))}</div>' if lv.get("note") else ""
-            tf = f' <span class="muted small">{esc(lv.get("tf", ""))}</span>' if lv.get("tf") else ""
-            zone_html = (f'<div class="zone mono">{num(zs["lo"], dec)}–{num(zs["hi"], dec)}'
-                         f'<span class="zone-chip {cls_map[zs["state"]]}">{lbl_map[zs["state"]]}</span>{tf}</div>'
-                         f'{sub}{note}')
-            row_cls = f"{verdict_cls(b['verdict'])}-row" + (" hit-row" if zs["state"] == "hit" else "")
-        else:
-            zone_html = '<span class="muted">—</span><div class="small muted">ยังไม่ระบุโซน</div>'
-            row_cls = f"{verdict_cls(b['verdict'])}-row"
         board_rows.append(
-            f"""<tr class="{row_cls}">
+            f"""<tr class="{verdict_cls(b['verdict'])}-row">
         <td class="mono">{esc(b['rank'])}</td><td><b>{esc(b['pair'])}</b></td>
         <td>{px_html}</td>
         <td>{chip(b['verdict'], verdict_cls(b['verdict']))}</td><td>{esc(b['side'])}</td>
-        <td class="zone-cell">{zone_html}</td>
         <td class="mono">{num(b['flow'], 0, True)}</td><td class="mono">{num(b['bias'], 3, True)}</td>
         <td class="mono">{num(abs(float(b['corr'])), 2) if b['corr'] is not None else "—"}</td>
         <td>{esc(b['status'])}</td><td class="muted">{esc(b['reason'])}</td></tr>""")
     board = "".join(board_rows)
-
-    def zdec(pair):
-        return 3 if pair.endswith("JPY") else 5
-
-    zone_banner = zone_alert_html(hits, nears, bool(lv_pairs), lv_all.get("updated"), zdec, "คู่")
-
-    az_hits, az_nears, az_rows = [], [], []
-    for key, label in (("XAU", "ทองคำ"), ("NQ100", "Nasdaq")):
-        q = (d.get("asset_q") or {}).get(key) or {}
-        px, ch = q.get("px"), q.get("chg")
-        lv = lv_pairs.get(key)
-        zs = zone_state(px, lv, near_pct)
-        dec = 1 if key == "NQ100" else 2
-        if px is not None:
-            ccls = "up" if (ch or 0) > 0 else ("down" if (ch or 0) < 0 else "muted")
-            carrow = "▲" if (ch or 0) > 0 else ("▼" if (ch or 0) < 0 else "=")
-            px_html = (f'<span class="px mono">{num(px, dec)}</span> '
-                       f'<span class="muted small">{esc(q.get("code", ""))}</span>'
-                       f'<div class="small {ccls}">{carrow} {pct(ch, 2)}</div>')
-        else:
-            px_html = '<span class="muted">—</span>'
-        if zs:
-            lbl_map = {"hit": "ถึงโซน", "near": "ใกล้โซน", "far": "รอ"}
-            if zs["state"] == "hit":
-                sub = '<div class="small muted">ราคาอยู่ในโซน</div>'
-                az_hits.append((key, zs, lv))
-            else:
-                side_txt = "ต่ำกว่าโซน" if zs["where"] == "below" else "สูงกว่าโซน"
-                sub = f'<div class="small muted">{side_txt} · ห่าง {zs["gap"]:.2f}%</div>'
-                if zs["state"] == "near":
-                    az_nears.append((key, zs, lv))
-            tf = f' <span class="muted small">{esc(lv.get("tf", ""))}</span>' if lv.get("tf") else ""
-            zone_html = (f'<div class="zone mono">{num(zs["lo"], dec)}–{num(zs["hi"], dec)}'
-                         f'<span class="zone-chip {zs["state"]}">{lbl_map[zs["state"]]}</span>{tf}</div>{sub}')
-            note_html = f'<div class="small">{esc(lv.get("note", ""))}</div>' if lv.get("note") else "—"
-            row_cls = "hit-row" if zs["state"] == "hit" else ""
-        else:
-            zone_html = '<span class="muted">—</span><div class="small muted">ยังไม่ระบุโซน</div>'
-            note_html = '<span class="muted">—</span>'
-            row_cls = ""
-        az_rows.append(
-            f"""<tr class="{row_cls}"><td><b>{esc(label)}</b> <span class="muted small">{esc(key)}</span></td>
-        <td>{px_html}</td><td class="zone-cell">{zone_html}</td><td class="small muted">{note_html}</td></tr>""")
-    az_dec = lambda k: 1 if k == "NQ100" else 2  # noqa: E731
-    az_banner = zone_alert_html(az_hits, az_nears, any(lv_pairs.get(k) for k in ("XAU", "NQ100")),
-                                lv_all.get("updated"), az_dec, "สินทรัพย์")
-    az_table = f"""<article class="panel plan plan-zones">
-      <h2>โซนรอทองคำ &amp; NQ — ราคาติ๊กเกอร์ + รอที่ราคา</h2>
-      {az_banner}
-      <div class="scroll"><table class="tbl azone">
-        <thead><tr><th>สินทรัพย์</th><th>ราคาติ๊กเกอร์</th><th>รอที่ราคา</th><th>เงื่อนไขยืนยัน / ยกเลิก</th></tr></thead>
-        <tbody>{''.join(az_rows)}</tbody></table></div>
-      <p class="muted small" style="margin:8px 0 0">ราคา XAU = สปอต (gold-api) · NQ = NQ=F (Yahoo) · โซนเก็บใน <span class="mono">data/pair_levels.json</span> (คีย์ XAU / NQ100) · อยู่ในโซน = กระพริบ "ถึงโซน" · ห่าง ≤ {near_pct}% = ใกล้โซน · เทียบกับราคาปิดล่าสุดตอน build</p>
-    </article>"""
 
     fund = "".join(
         f"""<tr><td><b>{esc(f['name'])}</b></td><td class="mono">{num(f['index'], 0)}</td>
@@ -708,16 +482,6 @@ def build(d):
         <img src="{c['file']}" alt="{esc(c['cap'])}" loading="lazy"></a>
         <figcaption>{esc(c['cap'])} · ปิด {esc(c['meta']['last_date'])}</figcaption></figure>"""
         for c in d["charts"])
-
-    ew_panels = "".join(
-        f"""<article class="panel ew-panel">
-        <div class="ew-head"><h3>{esc(c['ew']['title'])}</h3>{chip(c['ew']['status_label'], c['ew']['status_cls'])}</div>
-        <p class="ew-lead">{esc(c['ew']['headline'])}</p>
-        <ul class="ew-b">{''.join(f'<li>{esc(b)}</li>' for b in c['ew']['bullets'])}</ul>
-        <p class="ew-status"><b>{esc(c['ew']['status_label'])}:</b> {esc(c['ew']['status_text'])}</p>
-        <p class="small muted" style="margin:0">count อัปเดต {esc(c['ew']['updated'])} โดย Qoder · บรรทัดสถานะคำนวณใหม่จากราคาล่าสุดอัตโนมัติทุกครั้งที่ build</p>
-        </article>"""
-        for c in d["charts"] if c.get("ew") and c["ew"].get("panel"))
 
     flow = "".join(
         f"""<tr><td><b>{esc(f['sym'])}</b></td><td>{chip(f['flag'], f['cls'])}</td>
@@ -755,17 +519,11 @@ def build(d):
 </header>
 
 <nav class="nav">
-  <a href="#plans">แผน XAU/NQ</a><a href="#cotidx">COT Index &amp; Z</a><a href="#assets">11 ทรัพย์สิน</a><a href="#board">กระดานคู่</a>
-  <a href="#fund">กองทุน 5</a><a href="#ia">IA เต็มตาราง</a><a href="#corr">Corr</a><a href="#charts">กราฟ EW</a><a href="#flow">Flow proxy</a>
+  <a href="#cotidx">COT Index &amp; Z</a><a href="#assets">11 ทรัพย์สิน</a><a href="#board">กระดานคู่</a>
+  <a href="#fund">กองทุน 5</a><a href="#ia">IA เต็มตาราง</a><a href="#corr">Corr</a><a href="#charts">กราฟราคา</a><a href="#flow">Flow proxy</a>
 </nav>
 
-<p class="note">อัปเดตอัตโนมัติบน GitHub Actions — COT รายสัปดาห์ (CFTC) · ราคา/กราฟรายวัน (Yahoo) · หน้าคือภาพนิ่ง ณ รอบล่าสุด · anchor กระดาน: <b>{esc(d['anchor'])}</b> · cutoff |corr| {esc(d['cutoff'])}</p>
-
-<section id="plans" class="grid2">
-{plan_html(d['plans']['xau'], 'xau')}
-{plan_html(d['plans']['nq'], 'nq')}
-{az_table}
-</section>
+<p class="note">อัปเดตอัตโนมัติบน GitHub Actions ทั้งหน้า — COT รายสัปดาห์ (CFTC) · ราคา/กราฟรายวัน (Yahoo) · หน้าคือภาพนิ่ง ณ รอบล่าสุด · ไม่มีส่วนที่ต้องแก้มือ · anchor กระดาน: <b>{esc(d['anchor'])}</b> · cutoff |corr| {esc(d['cutoff'])}</p>
 
 <section id="cotidx">
   <h2 class="sec">COT Index &amp; Z — มาตรวัดกองทุน (V1700 · Institutional_Analytics)</h2>
@@ -786,11 +544,10 @@ def build(d):
 
 <section id="board">
   <h2 class="sec">กระดานเลือกคู่เทรด TOP 10</h2>
-  {zone_banner}
   <div class="scroll"><table class="tbl board">
-    <thead><tr><th>#</th><th>Pair</th><th>ราคาติ๊กเกอร์</th><th>Verdict</th><th>ทิศ</th><th>รอที่ราคา</th><th>Flow 1W</th><th>%Bias</th><th>|Corr|</th><th>สถานะ</th><th>เหตุผล</th></tr></thead>
+    <thead><tr><th>#</th><th>Pair</th><th>ราคาติ๊กเกอร์</th><th>Verdict</th><th>ทิศ</th><th>Flow 1W</th><th>%Bias</th><th>|Corr|</th><th>สถานะ</th><th>เหตุผล</th></tr></thead>
     <tbody>{board}</tbody></table></div>
-  <p class="muted small">ราคาติ๊กเกอร์ = ปิดล่าสุดจาก Yahoo (คู่ <span class="mono">=X</span> · ถ้าดึงไม่ได้ใช้ cross จาก <span class="mono">daily_close.csv</span>) · รอที่ราคา = โซนราคาที่ Qoder อ่านกราฟแล้วบันทึกใน <span class="mono">data/pair_levels.json</span> (อยู่ห่างจากโซน ≤ {near_pct}% = ใกล้โซน · ไฟกระพริบ = ราคาอยู่ในโซน) — สถานะเทียบกับราคาล่าสุดตอน build</p>
+  <p class="muted small">ราคาติ๊กเกอร์ = ปิดล่าสุดจาก Yahoo (คู่ <span class="mono">=X</span> · ถ้าดึงไม่ได้ใช้ cross จาก <span class="mono">daily_close.csv</span>) — สถานะเทียบกับราคาล่าสุดตอน build</p>
   <p class="muted small">{esc(d['guard'])}</p>
 </section>
 
@@ -813,15 +570,14 @@ def build(d):
   <div class="panel">
     <div class="corr-list">{corr}</div>
     <p class="verdict-box">{esc(d['corr_summary'])}</p>
-    <p class="muted small">เกณฑ์: |r| ≥ {esc(b_th[0])} ใช้ยืนยัน · &lt; {esc(b_th[1])} แยกทาง · Δ20D−46W ≥ {esc(b_th[2])} = regime ชั่วคราว · Correlation ไม่บอก lead-lag</p>
+    <p class="muted small">คำนวณใหม่ทุกครั้งที่ build จาก <span class="mono">data/daily_close.csv</span> (ผลตอบแทนรายวัน ย้อนหลัง N วัน) · เกณฑ์: |r| ≥ {esc(b_th[0])} ใช้ยืนยัน · &lt; {esc(b_th[1])} แยกทาง · Δ20D−46W ≥ {esc(b_th[2])} = regime ชั่วคราว · Correlation ไม่บอก lead-lag</p>
   </div>
 </section>
 
 <section id="charts">
-  <h2 class="sec">กราฟ Elliott Wave (count โดย Qoder + แท่งเทียนอัตโนมัติ)</h2>
-  <div class="ew-list">{ew_panels}</div>
+  <h2 class="sec">กราฟราคา + ZigZag/Fib อัตโนมัติ</h2>
   <div class="charts">{charts}</div>
-  <p class="muted small">แท่งเทียน/ราคาอัปเดตอัตโนมัติจาก Yahoo ทุกวัน · ป้ายเวฟ โซนเป้า และเส้นทริกเกอร์ = count ที่ Qoder ตรวจด้วยตา เก็บใน <span class="mono">data/ew_count.json</span> (อัปเดตเมื่อโครงสร้างเปลี่ยน) · บรรทัดสถานะคำนวณใหม่จากราคาล่าสุดอัตโนมัติ · กราฟที่ไม่มี count แสดง ZigZag+Fib อัตโนมัติ · ทองคำแสดงเป็นสปอต (ฟิวเจอร์ส – basis)</p>
+  <p class="muted small">อัปเดตอัตโนมัติจาก Yahoo ทุกวัน (แท่งเทียน + ZigZag + ไฟโบย้อนหลัง) · ไม่มีการนับเวฟด้วยมือบนบอร์ด · ทองคำแสดงเป็นสปอต (ฟิวเจอร์ส – basis สดจาก gold-api)</p>
 </section>
 
 <section id="flow">
