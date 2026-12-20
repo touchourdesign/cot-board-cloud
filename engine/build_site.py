@@ -32,7 +32,7 @@ MAJOR_TABLE = USD_MAJORS + ("XAUUSD", "NQ100", "OIL", "SP500")
 CFTC_URL = "https://publicreporting.cftc.gov/resource/6dca-aqww.json"
 SP500_MKT = "E-MINI S&P 500 - CHICAGO MERCANTILE EXCHANGE"
 TH_TZ = datetime.timezone(datetime.timedelta(hours=7))
-TRIGGER_URL = ""  # Cloudflare Worker URL for the manual update button (set after Worker deploy)
+TRIGGER_URL = "https://divine-firefly-982ccot-trigger.touchourdesign.workers.dev/"
 
 UPDATE_JS = """(function () {
   var TRIGGER = "__TRIGGER_URL__";
