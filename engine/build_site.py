@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """Build static COT board site (public/index.html + charts) from repo data."""
 import csv
+import datetime
 import html
 import json
 import sys
 import urllib.parse
 import urllib.request
-import datetime
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -19,17 +19,28 @@ CHARTS = DIST / "charts"
 WB = ROOT / "data" / "COT_DATA.xlsx"
 CSV = ROOT / "data" / "daily_close.csv"
 TH_MON = ["", "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."]
-
 THAI = {"USD": "ดอลลาร์", "EUR": "ยูโร", "GBP": "ปอนด์", "CAD": "แคนาดา", "AUD": "ออสซี่",
         "NZD": "นิวซีแลนด์", "CHF": "ฟรังค์", "JPY": "เยน", "XAU": "ทองคำ", "NQ100": "แนสแดก", "Oil": "น้ำมัน"}
 PRICE_MAP = {"USD": ("DXY", "USD"), "EUR": ("EURUSD", "EURUSD"), "GBP": ("GBPUSD", "GBPUSD"),
              "CAD": ("USDCAD", "USDCAD"), "AUD": ("AUDUSD", "AUDUSD"), "NZD": ("NZDUSD", "NZDUSD"),
              "CHF": ("USDCHF", "USDCHF"), "JPY": ("USDJPY", "USDJPY"),
              "XAU": ("GC=F", "XAU"), "NQ100": ("^NDX", "NQ100"), "Oil": ("CL=F", "Oil")}
+FX = ("USD", "EUR", "GBP", "CAD", "AUD", "NZD", "CHF", "JPY")
+ASSET_SHEETS = FX + ("XAU", "NQ100", "Oil")
+TH_TZ = datetime.timezone(datetime.timedelta(hours=7))
 
 
 def th_date(d):
     return f"{d.day} {TH_MON[d.month]} {d.year + 543}"
+
+
+def th_dt(iso):
+    try:
+        t = datetime.datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+        t = t.astimezone(TH_TZ)
+        return f"{t.day}/{t.month}/{t.year + 543} {t.strftime('%H:%M')} น."
+    except Exception:
+        return ""
 
 
 def esc(v):
@@ -99,7 +110,11 @@ def fetch_pair_quote(pair):
 
 
 def apply_pair_quotes(d):
-    pairs = [str(b["pair"]).upper() for b in d.get("board", [])]
+    pairs = []
+    for b in d.get("board", []):
+        p = str(b["pair"]).upper()
+        if len(p) == 6 and p[:3] in FX and p[3:] in FX:
+            pairs.append(p)
     if not pairs:
         return
     quotes = {}
@@ -112,7 +127,7 @@ def apply_pair_quotes(d):
             b["px"] = px
             b["px_chg"] = ((px / prev - 1) * 100) if prev else None
             b["px_src"] = "yahoo"
-        else:
+        elif b.get("px") is not None:
             b["px_src"] = "cross"
 
 
@@ -120,19 +135,23 @@ def apply_asset_quotes(d):
     q = {}
     fut, pfut = fetch_yahoo_last("GC=F")
     if fut:
-        spot = None
+        spot, ts = None, None
         try:
             req = urllib.request.Request("https://api.gold-api.com/price/XAU",
                                          headers={"User-Agent": "Mozilla/5.0"})
-            spot = float(json.load(urllib.request.urlopen(req, timeout=20))["price"])
+            raw = json.load(urllib.request.urlopen(req, timeout=20))
+            spot = float(raw["price"])
+            ts = raw.get("updatedAt") or raw.get("updated_at")
         except Exception as e:
             print("spot fail", e)
         if spot and spot > 0 and abs(fut - spot) < 0.05 * fut:
             basis = fut - spot
             prev = (pfut - basis) if pfut else None
-            q["XAU"] = dict(px=spot, chg=((spot / prev - 1) * 100) if prev else None, code="สปอต")
+            q["XAU"] = dict(px=spot, chg=((spot / prev - 1) * 100) if prev else None,
+                            code="สปอต", fut=fut, pfut=pfut, basis=basis, ts=ts)
         else:
-            q["XAU"] = dict(px=fut, chg=((fut / pfut - 1) * 100) if pfut else None, code="GC=F")
+            q["XAU"] = dict(px=fut, chg=((fut / pfut - 1) * 100) if pfut else None,
+                            code="GC=F", fut=fut)
     nq, pnq = fetch_yahoo_last("NQ=F")
     if nq:
         q["NQ100"] = dict(px=nq, chg=((nq / pnq - 1) * 100) if pnq else None, code="NQ=F")
@@ -141,6 +160,33 @@ def apply_asset_quotes(d):
             p = d["prices"].get(key) or {}
             q[key] = dict(px=p.get("price"), chg=p.get("chg"), code=p.get("code", ""))
     d["asset_q"] = q
+
+
+def fill_board_prices(d):
+    aq = d.get("asset_q") or {}
+    for b in d["board"]:
+        if b.get("px") is not None:
+            continue
+        pair = str(b["pair"]).upper()
+        if pair == "XAUUSD":
+            src = aq.get("XAU") or {}
+        elif pair == "NQ100":
+            src = aq.get("NQ100") or {}
+        elif pair == "OIL":
+            src = d["prices"].get("Oil") or {}
+        else:
+            src = {}
+        b["px"] = src.get("px", src.get("price"))
+        b["px_chg"] = src.get("chg")
+
+
+def apply_basis_to_flow(d):
+    aq = (d.get("asset_q") or {}).get("XAU") or {}
+    if aq.get("basis"):
+        d["xau_basis"] = aq["basis"]
+        for f in d.get("flow", []):
+            if f["sym"] == "XAU" and f.get("p2") is not None:
+                f["px_spot"] = f["p2"] - aq["basis"]
 
 
 def load_csv():
@@ -170,6 +216,7 @@ def rets(vals, n):
 
 FLOW_CFG = [("XAU", "J", "VOL_XAU"), ("NQ100", "J", "VOL_NQ"),
             ("EUR", "K", "VOL_EUR"), ("Oil", "J", "VOL_OIL")]
+TH_OI, TH_PX = 0.5, 0.4
 
 
 def flow_stats(w, rows):
@@ -197,9 +244,17 @@ def flow_stats(w, rows):
             vlbl, vcls = "เบา", "warn"
         else:
             vlbl, vcls = "ปกติ", "neutral"
-        up = p2 is not None and p3 not in (None, 0) and p2 > p3
-        oi_up = oi2 is not None and oi3 is not None and oi2 > oi3
-        if up and oi_up:
+        d_oi_pct = ((oi2 / oi3 - 1) * 100) if (oi2 and oi3) else None
+        chg = ((p2 / p3 - 1) * 100) if (p2 and p3) else None
+        up = chg is not None and chg > 0
+        oi_up = d_oi_pct is not None and d_oi_pct > 0
+        weak = (d_oi_pct is None or chg is None
+                or abs(d_oi_pct) < TH_OI or abs(chg) < TH_PX)
+        if weak:
+            flag, cls = "ไม่ชัด/ทรงตัว", "neutral"
+            why = (f"ΔOI หรือราคาเปลี่ยนน้อย (เกณฑ์ |ΔOI| ≥ {TH_OI}% และ |ราคา| ≥ {TH_PX}%)"
+                   " — ยังไม่ชัดว่าเงินใหม่เข้า/ออก")
+        elif up and oi_up:
             flag, cls, why = "เงินใหม่เข้า", "up", "OI เพิ่ม + ราคาขึ้น — เงินใหม่หนุน"
         elif up:
             flag, cls, why = "Short covering", "warn", "ราคาขึ้นแต่ OI ลด — ปิด short ไม่ใช่เงินใหม่"
@@ -210,8 +265,7 @@ def flow_stats(w, rows):
         out.append(dict(
             sym=sym, flag=flag, cls=cls, why=why,
             d_oi=(oi2 - oi3) if (oi2 is not None and oi3 is not None) else None,
-            d_oi_pct=((oi2 / oi3 - 1) * 100) if (oi2 and oi3) else None,
-            d_nc=nc2 - nc3, chg=((p2 / p3 - 1) * 100) if (p2 and p3) else None,
+            d_oi_pct=d_oi_pct, d_nc=nc2 - nc3, chg=chg, p2=p2, p3=p3,
             ratio=ratio, vlbl=vlbl, vcls=vcls,
             v_last=v_last, v_prev=v_prev, v_chg=v_chg,
         ))
@@ -231,14 +285,133 @@ def vol_prev_html(f):
             f'<span class="{cls}">{arrow} {c:+.1f}%</span>')
 
 
+def compute_board(w, hist, weeks, anchor, cutoff):
+    """Recompute TOP-10 board in Python (flow push / bias / corr vs anchor / verdict)."""
+
+    def bias_of(sym):
+        h = hist.get(sym) or []
+        return (h[0]["net"] / h[0]["oi"]) if h and h[0]["oi"] else None
+
+    def dnet_of(sym):
+        h = hist.get(sym) or []
+        return (h[0]["net"] - h[1]["net"]) if len(h) >= 2 else None
+
+    def leg(ccy, row):
+        ccy = str(ccy or "")
+        if ccy == "USD":
+            return 1.0
+        if ccy in ("XAU", "NQ100", "Oil"):
+            return row.get(ccy)
+        if ccy in ("EUR", "GBP", "AUD", "NZD"):
+            return row.get(ccy + "USD")
+        if ccy in ("CAD", "CHF", "JPY"):
+            v = row.get("USD" + ccy)
+            return (1.0 / v) if v else None
+        return None
+
+    def closes(base, quote, n=46):
+        out = []
+        for row in weeks:
+            a = leg(base, row)
+            b = leg(quote, row) if quote else 1.0
+            if a and b:
+                out.append((row.get("Report_Date"), a / b))
+            if len(out) >= n:
+                break
+        return out
+
+    def wret(vals):
+        return [vals[i] / vals[i - 1] - 1 for i in range(1, len(vals))]
+
+    a_base, a_quote = anchor[:3], anchor[3:]
+    anc_map = dict(closes(a_base, a_quote))
+    ps = w["Pairs_28_Plus_Core"]
+    rows = []
+    for r in range(6, 37):
+        name = ps.cell(r, 1).value
+        if not name:
+            continue
+        pair = str(name).upper()
+        base = str(ps.cell(r, 3).value or "")
+        qv = ps.cell(r, 4).value
+        quote = str(qv) if qv not in (None, "") else None
+        fb = dnet_of(base)
+        fq = dnet_of(quote) if quote else 0.0
+        flow = (fb - fq) if (fb is not None and fq is not None) else None
+        bb = bias_of(base)
+        bq = bias_of(quote) if quote else None
+        bias = (bb - bq) if (bb is not None and bq is not None) else None
+        cval = None
+        ser = [(d_, p_) for d_, p_ in closes(base, quote) if d_ in anc_map]
+        if len(ser) >= 30:
+            asc = list(reversed(ser))
+            cval = corr(wret([p_ for _, p_ in asc]), wret([anc_map[d_] for d_, _ in asc]))
+        cc = abs(cval) if cval is not None else None
+        if pair == anchor:
+            verdict = "ANCHOR"
+        elif cc is not None and cc >= cutoff:
+            verdict = "AVOID"
+        elif flow is not None and flow > 0 and bias is not None and bias > 0:
+            verdict = "TRADE LONG"
+        elif flow is not None and flow < 0 and bias is not None and bias < 0:
+            verdict = "TRADE SHORT"
+        elif bias is None and flow is not None and flow > 0:
+            verdict = "LONG (flow)"
+        elif bias is None and flow is not None and flow < 0:
+            verdict = "SHORT (flow)"
+        else:
+            verdict = "WAIT"
+        if verdict == "ANCHOR":
+            reason = "ไม้หลัก (anchor) — ใช้เป็นตัวเทียบ |corr|"
+        elif verdict == "AVOID":
+            reason = f"corr {cc:.2f} ≥ {cutoff:.2f} — ทับ/สวน anchor"
+        elif verdict in ("TRADE LONG", "TRADE SHORT"):
+            reason = "flow + bias ทางเดียวกัน — รอ trigger ราคา"
+        elif verdict in ("LONG (flow)", "SHORT (flow)"):
+            reason = "flow เดี่ยว (ไม่มี bias) — ยืนยันด้วยกราฟ"
+        elif flow is not None and bias is not None:
+            reason = "flow ขัด bias — รอให้ตรงกัน"
+        else:
+            reason = "ข้อมูลไม่พอ — รองวดถัดไป"
+        side = "↑ LONG" if "LONG" in verdict else ("↓ SHORT" if "SHORT" in verdict else "—")
+        rows.append(dict(pair=pair, flow=flow, bias=bias, corr=cc, verdict=verdict,
+                         side=side, reason=reason, score=None))
+
+    t2 = max((abs(x["flow"]) for x in rows if x["flow"] is not None), default=0) or 1.0
+    t3 = max((abs(x["bias"]) for x in rows if x["bias"] is not None), default=0) or 1.0
+    for i, x in enumerate(rows):
+        if x["verdict"] == "ANCHOR":
+            x["score"] = -1.0
+            continue
+        sc = (abs(x["flow"]) / t2 if x["flow"] is not None else 0.0)
+        sc += (abs(x["bias"]) / t3 if x["bias"] is not None else 0.0)
+        sc += (40 - i) / 100000
+        if x["verdict"] in ("TRADE LONG", "TRADE SHORT"):
+            sc += 1.0
+        elif x["verdict"] in ("LONG (flow)", "SHORT (flow)"):
+            sc += 0.3
+        if x["verdict"] == "AVOID":
+            sc *= 0.2
+        x["score"] = sc
+    rows.sort(key=lambda x: -x["score"])
+    board = []
+    for i, x in enumerate(rows[:10], 1):
+        board.append(dict(rank=i, pair=x["pair"], flow=x["flow"], bias=x["bias"], corr=x["corr"],
+                          verdict=x["verdict"], side=x["side"], reason=x["reason"]))
+    meta = dict(n_avoid=sum(1 for x in rows if x["verdict"] == "AVOID"),
+                n_aligned=sum(1 for x in rows if x["verdict"] in ("TRADE LONG", "TRADE SHORT")),
+                n_wait=sum(1 for x in rows if x["verdict"] == "WAIT"),
+                universe=len(rows))
+    return board, meta
+
+
 def load():
     w = openpyxl.load_workbook(WB, data_only=True)
 
     qa = w["QA_Validation"]
     d = {}
     d["qa"] = (qa["B3"].value or "").strip()
-    ts = qa["B4"].value
-    d["qa_ts"] = ts
+    d["qa_ts"] = qa["B4"].value
 
     rows = load_csv()
     latest = datetime.date.fromisoformat(rows[-1]["date"])
@@ -250,29 +423,52 @@ def load():
         d["prices"][sym] = dict(code=label, price=p2, chg=chg)
 
     xau_d = w["XAU"]["B2"].value
-    d["cot_week"] = f"{xau_d.day} {TH_MON[xau_d.month]} {xau_d.year}" if isinstance(xau_d, datetime.datetime) else ""
+    d["cot_week"] = th_date(xau_d.date()) if isinstance(xau_d, datetime.datetime) else ""
+
+    # weekly NC-net history per asset sheet (newest first)
+    hist = {}
+    for s in ASSET_SHEETS:
+        ws = w[s]
+        h = []
+        r = 2
+        while len(h) < 60:
+            dc, oi = ws.cell(r, 2).value, ws.cell(r, 3).value
+            nl, ns = ws.cell(r, 4).value, ws.cell(r, 5).value
+            if dc is None or oi is None or nl is None or ns is None:
+                break
+            try:
+                h.append(dict(oi=float(oi), net=float(nl) - float(ns)))
+            except (TypeError, ValueError):
+                break
+            r += 1
+        hist[s] = h
+    d["dnet"] = {s: (h[0]["net"] - h[1]["net"]) if len(h) >= 2 else None for s, h in hist.items()}
 
     dash = w["Dashboard"]
-    d["anchor"] = dash["B3"].value
-    d["cutoff"] = dash["D3"].value
-    d["guard"] = dash["B18"].value
-    d["board"] = []
-    for r in range(7, 17):
-        row = [dash.cell(r, c).value for c in range(1, 10)]
-        if row[1]:
-            d["board"].append(dict(rank=row[0], pair=row[1], verdict=row[2], side=row[3],
-                                   flow=row[4], bias=row[5], corr=row[6], status=row[7], reason=row[8]))
+    d["anchor"] = str(dash["B3"].value or "USDCAD").upper()
+    try:
+        d["cutoff"] = float(dash["D3"].value)
+    except (TypeError, ValueError):
+        d["cutoff"] = 0.7
+
+    wc = w["COT_Weekly_Close"]
+    hdr = {}
+    for c in range(1, wc.max_column + 1):
+        v = wc.cell(1, c).value
+        if v:
+            hdr[str(v)] = c
+    weeks = []
+    r = 2
+    while wc.cell(r, 1).value is not None and len(weeks) < 60:
+        weeks.append({k: wc.cell(r, c).value for k, c in hdr.items()})
+        r += 1
+
+    d["board"], d["board_meta"] = compute_board(w, hist, weeks, d["anchor"], d["cutoff"])
     for b in d["board"]:
         p2 = pair_quote(b["pair"], rows[-1])
         p1 = pair_quote(b["pair"], rows[-2]) if len(rows) >= 2 else None
         b["px"] = p2
         b["px_chg"] = ((p2 / p1 - 1) * 100) if (p2 and p1) else None
-    d["fund"] = []
-    for r in range(33, 38):
-        row = [dash.cell(r, c).value for c in range(1, 7)]
-        if row[0]:
-            d["fund"].append(dict(name=row[0], index=row[1], z=row[2], commz=row[3],
-                                  status=row[4], advice=row[5]))
 
     ia = w["Institutional_Analytics"]
     d["cards"] = []
@@ -300,7 +496,9 @@ def load():
                       ("Price 20D (daily)", 20), ("Price 120D (daily)", 120),
                       ("Price 250D (daily)", 250)):
         v = corr(rets(xs, nd), rets(ns, nd))
-        d["corr"].append(dict(label=label, value=v, src="daily_close.csv", verdict=verdict(v)))
+        start = rows[max(0, len(rows) - 1 - nd)]["date"]
+        src = f"daily_close.csv · {th_date(datetime.date.fromisoformat(start))} – {d['daily_latest']}"
+        d["corr"].append(dict(label=label, value=v, src=src, verdict=verdict(v)))
     v20 = d["corr"][2]["value"]
     v46 = d["corr"][0]["value"]
     if v20 is None or v46 is None:
@@ -309,7 +507,7 @@ def load():
         head = ("ไปด้วยกัน — ใช้ NQ ยืนยันจังหวะทองได้" if abs(v20) >= th[0] and v20 > 0
                 else "สวนทางชัด — ใช้เป็นตัวกรองกลับทาง" if abs(v20) >= th[0]
                 else "แยกทาง/อ่อน — อย่าใช้ NQ เป็นตัวยืนยัน เทรดตาม COT")
-        d["corr_summary"] = f"สรุป: {head} · เส้นฐาน 46W = {v46:.2f} · Δ20D−46W = {v20 - v46:+.2f}"
+        d["corr_summary"] = f"สรุป: {head} · เส้นฐาน 46W = {v46:.2f} · Δ20D–46W = {v20 - v46:+.2f}"
     d["corr_th"] = th
     d["flow"] = flow_stats(w, rows)
     w.close()
@@ -319,9 +517,9 @@ def load():
 def render_charts():
     sys.path.insert(0, str(HERE))
     import ew_chart
-    jobs = [("GC", "W1", "GC_W1.png", "ทองคำ GC — W1"),
-            ("GC", "D1", "GC_D1.png", "ทองคำ GC — D1"),
-            ("GC", "H1", "GC_H1.png", "ทองคำ GC — H1"),
+    jobs = [("GC", "W1", "GC_W1.png", "ทองคำ GC (สปอต) — W1"),
+            ("GC", "D1", "GC_D1.png", "ทองคำ GC (สปอต) — D1"),
+            ("GC", "H1", "GC_H1.png", "ทองคำ GC (สปอต) — H1"),
             ("NQ", "D1", "NQ_D1.png", "Nasdaq NQ — D1")]
     out = []
     CHARTS.mkdir(parents=True, exist_ok=True)
@@ -351,8 +549,8 @@ def verdict_cls(v):
 
 
 def idx_state_cls(c):
-    idx = c["index"] or 0
-    if str(c["status"]) == "ปกติ":
+    idx = c.get("index") or 0
+    if str(c.get("status")) == "ปกติ":
         return "neutral"
     if idx >= 80:
         return "down"
@@ -361,26 +559,16 @@ def idx_state_cls(c):
     return "neutral"
 
 
-def card_html(c, price):
-    sym = c["sym"]
-    p = price.get(sym, {})
+def card_html(sym, price):
+    p = price.get(sym) or {}
     chg = p.get("chg")
-    chg_cls = "up" if (chg or 0) > 0 else ("down" if (chg or 0) < 0 else "neutral")
-    idx = c["index"] or 0
+    ccls = "up" if (chg or 0) > 0 else ("down" if (chg or 0) < 0 else "neutral")
+    dec = 2 if sym in ("USD", "XAU", "NQ100", "Oil", "JPY") else 4
     return f"""
-    <article class="card">
-      <div class="card-top"><div><div class="sym">{esc(sym)}</div><div class="sub">{esc(THAI.get(sym, sym))}</div></div>
-        {chip(c["status"], idx_state_cls(c))}</div>
-      <div class="price">{num(p.get("price"), 2 if sym in ("USD", "XAU", "NQ100", "Oil", "JPY") else 4)} <span class="code">{esc(p.get("code", ""))}</span></div>
-      <div class="chg {chg_cls}">{pct(chg, 2)} <span class="muted">vs ปิดก่อน</span></div>
-      <div class="meter"><div class="meter-label"><span>COT Index 46W</span><b>{num(idx, 0)}</b></div>
-        <div class="meter-bar"><i style="width:{max(2, min(100, idx)):.1f}%"></i></div></div>
-      <dl class="kv">
-        <div><dt>Net NC</dt><dd>{num(c["net"], 0, True)}</dd></div>
-        <div><dt>Z 46W</dt><dd>{num(c["z"], 2, True)}</dd></div>
-        <div><dt>Δ4W</dt><dd>{num(c["d4w"], 0, True)}</dd></div>
-        <div><dt>Mom 3W</dt><dd>{pct(c["mom"], 1)}</dd></div>
-      </dl>
+    <article class="card pcard">
+      <div class="sym">{esc(sym)} <span class="muted small">{esc(THAI.get(sym, sym))}</span></div>
+      <div class="price">{num(p.get("price"), dec)} <span class="code">{esc(p.get("code", ""))}</span></div>
+      <div class="chg {ccls}">{pct(chg, 2)} <span class="muted">vs ปิดก่อน</span></div>
     </article>"""
 
 
@@ -407,23 +595,17 @@ def idx_card_html(c):
       <div class="idx-gauge" role="img" aria-label="COT Index {idx:.0f} จาก 100"><i style="left:{max(1, min(99, idx)):.1f}%"></i></div>
       <div class="idx-ends"><span>0 · ขายตึง</span><span>50</span><span>ซื้อตึง · 100</span></div>
       <div class="idx-flags">{''.join(flags)}</div>
-      <dl class="kv">
-        <div><dt>Net NC</dt><dd>{num(c['net'], 0, True)}</dd></div>
-        <div><dt>Pctl 48W</dt><dd>{num(c['pctl'], 0)}%</dd></div>
-        <div><dt>Comm Z</dt><dd>{num(commz, 2, True)}</dd></div>
-        <div><dt>Mom 3W</dt><dd>{pct(c['mom'], 1)}</dd></div>
-        <div><dt>ΔNet 4W</dt><dd>{num(c['d4w'], 0, True)}</dd></div>
-        <div><dt>ΔNet 13W</dt><dd>{num(c['d13w'], 0, True)}</dd></div>
-      </dl>
     </article>"""
 
 
 def build(d):
+    aq = d.get("asset_q") or {}
     card_px = dict(d["prices"])
-    aq = (d.get("asset_q") or {}).get("XAU") or {}
-    if aq.get("px"):
-        card_px["XAU"] = dict(price=aq["px"], chg=aq.get("chg"), code=aq.get("code", "สปอต"))
-    cards = "".join(card_html(c, card_px) for c in d["cards"])
+    for key in ("XAU", "NQ100"):
+        a = aq.get(key) or {}
+        if a.get("px"):
+            card_px[key] = dict(price=a["px"], chg=a.get("chg"), code=a.get("code", ""))
+    cards = "".join(card_html(c["sym"], card_px) for c in d["cards"])
 
     idx_sorted = sorted(d["cards"], key=lambda c: (0 if c["sym"] == "XAU" else (1 if c["sym"] == "NQ100" else 2)))
     idx_cards = "".join(idx_card_html(c) for c in idx_sorted)
@@ -438,6 +620,51 @@ def build(d):
         parts.append(s)
     idx_sum = ("ตึงสุดขั้ว: " + "&nbsp; ·&nbsp; ".join(parts)) if parts else ""
 
+    # ---- focus: gold + NQ (auto) ----
+    by_sym = {c["sym"]: c for c in d["cards"]}
+    flow_by = {f["sym"]: f for f in d["flow"]}
+    c0, c2 = d["corr"][0], d["corr"][2]
+
+    def focus_card(sym, title, sub):
+        c = by_sym.get(sym) or {}
+        p = card_px.get(sym) or {}
+        f = flow_by.get(sym) or {}
+        cls = idx_state_cls(c) if c else "neutral"
+        ch = p.get("chg")
+        ccls = "up" if (ch or 0) > 0 else ("down" if (ch or 0) < 0 else "muted")
+        dec = 2 if sym in ("XAU", "NQ100") else 4
+        extra = ""
+        if sym == "XAU":
+            a = aq.get("XAU") or {}
+            if a.get("basis"):
+                ts = th_dt(a.get("ts"))
+                extra = (f'<p class="focus-sub">GC=F {num(a.get("fut"), 2)} – basis {num(a.get("basis"), 2)} = สปอต'
+                         + (f' · quote {esc(ts)}' if ts else "") + "</p>")
+            else:
+                extra = '<p class="focus-sub">gold-api ใช้ไม่ได้รอบนี้ — แสดง GC=F ฟิวเจอร์สแทน</p>'
+        elif sym == "NQ100":
+            extra = '<p class="focus-sub">NQ=F ฟิวเจอร์ส (Yahoo) · ใช้แทนดัชนี ^NDX ในตาราง IA</p>'
+        items = [("COT Index 46W", f"{num(c.get('index'), 0)}/100"),
+                 ("ΔNet 1W (flow)", num(d.get("dnet", {}).get(sym), 0, True)),
+                 ("Δ4W", num(c.get("d4w"), 0, True)),
+                 ("Δ13W", num(c.get("d13w"), 0, True)),
+                 ("Z 46W", num(c.get("z"), 2, True)),
+                 ("Comm Z", num(c.get("commz"), 2, True)),
+                 ("Flow สัปดาห์", esc(f.get("flag", "—")))]
+        if sym == "XAU":
+            items.append(("Corr NQ 46W", f"{num(c0['value'], 2, True)} {esc(c0['verdict'])}"))
+            items.append(("Corr NQ 20D", f"{num(c2['value'], 2, True)} {esc(c2['verdict'])}"))
+        kv = "".join(f"<div><dt>{k}</dt><dd>{v}</dd></div>" for k, v in items)
+        return f"""
+    <article class="focus-card{' gold' if sym == 'XAU' else ''}">
+      <div class="idx-head"><div><span class="idx-sym">{esc(title)}</span> <span class="muted small">{esc(sub)}</span></div>{chip(c.get('status', ''), cls)}</div>
+      <div class="focus-px"><b>{num(p.get('price'), dec)}</b><span class="code">{esc(p.get('code', ''))}</span><span class="chg {ccls}">{pct(ch, 2)}</span></div>
+      {extra}
+      <dl class="kv">{kv}</dl>
+    </article>"""
+
+    focus = focus_card("XAU", "XAUUSD", "ทองคำ (สปอต)") + focus_card("NQ100", "NQ100", "แนสแดก 100")
+
     board_rows = []
     for b in d["board"]:
         pair = str(b["pair"]).upper()
@@ -450,20 +677,23 @@ def build(d):
                        f'<div class="small {ccls}">{carrow} {pct(ch, 2)}</div>')
         else:
             px_html = '<span class="muted">—</span>'
+        fl = b.get("flow")
+        fcls = "pos" if (fl or 0) > 0 else ("neg" if (fl or 0) < 0 else "muted")
+        cq = b.get("corr")
+        bc = b.get("bias")
         board_rows.append(
             f"""<tr class="{verdict_cls(b['verdict'])}-row">
         <td class="mono">{esc(b['rank'])}</td><td><b>{esc(b['pair'])}</b></td>
         <td>{px_html}</td>
+        <td class="mono {fcls}">{num(fl, 0, True) if fl is not None else '—'}</td>
+        <td class="mono">{num(bc, 3, True) if bc is not None else '—'}</td>
+        <td class="mono">{num(cq, 2) if cq is not None else '—'}</td>
         <td>{chip(b['verdict'], verdict_cls(b['verdict']))}</td><td>{esc(b['side'])}</td>
-        <td class="mono">{num(b['bias'], 3, True)}</td>
         <td class="muted">{esc(b['reason'])}</td></tr>""")
     board = "".join(board_rows)
-
-    fund = "".join(
-        f"""<tr><td><b>{esc(f['name'])}</b></td><td class="mono">{num(f['index'], 0)}</td>
-        <td class="mono">{num(f['z'], 2, True)}</td><td class="mono">{num(f['commz'], 2, True)}</td>
-        <td>{esc(f['status'])}</td><td class="muted">{esc(f['advice'])}</td></tr>"""
-        for f in d["fund"])
+    bm = d["board_meta"]
+    guard = (f"anchor {d['anchor']} · corr cutoff {d['cutoff']:.2f} · คู่ทับ (AVOID) {bm['n_avoid']} คู่ · "
+             f"flow+bias ทางเดียวกัน {bm['n_aligned']} คู่ · WAIT {bm['n_wait']} คู่ · จากทั้งหมด {bm['universe']} แถว")
 
     ia = "".join(
         f"""<tr><td><b>{esc(c['sym'])}</b></td><td class="mono">{num(c['net'], 0, True)}</td>
@@ -474,7 +704,7 @@ def build(d):
         for c in d["cards"])
 
     corr = "".join(
-        f"""<div class="corr-row"><div class="corr-name">{esc(r['label'])}<span class="muted"> · {esc(r['src'])}</span></div>
+        f"""<div class="corr-row"><div class="corr-name">{esc(r['label'])}<div class="muted small">{esc(r['src'])}</div></div>
         <div class="corr-bar"><i class="{'up' if (r['value'] or 0) > 0 else 'down'}" style="width:{min(100, abs(float(r['value'] or 0)) * 100):.1f}%"></i></div>
         <div class="corr-val mono">{num(r['value'], 3, True)}</div>
         <div>{chip(r['verdict'], 'up' if r['verdict'] == 'ตามกันชัด' else ('warn' if r['verdict'] == 'ปานกลาง' else 'neutral'))}</div></div>"""
@@ -483,13 +713,20 @@ def build(d):
     charts = "".join(
         f"""<figure class="chart"><a href="{c['file']}" target="_blank" rel="noopener">
         <img src="{c['file']}" alt="{esc(c['cap'])}" loading="lazy"></a>
-        <figcaption>{esc(c['cap'])} · ปิด {esc(c['meta']['last_date'])}</figcaption></figure>"""
+        <figcaption>{esc(c['cap'])} · ปิด {esc(c['meta']['last_date'])} (เวลาไทย)</figcaption></figure>"""
         for c in d["charts"])
+
+    def flow_px_cell(f):
+        if f["sym"] == "XAU" and f.get("px_spot") is not None and d.get("xau_basis"):
+            return (f'<span class="mono">{num(f["px_spot"], 2)} <span class="muted small">สปอต</span></span>'
+                    f'<div class="small muted">GC=F {num(f.get("p2"), 2)} – basis {num(d["xau_basis"], 2)}</div>')
+        dec2 = 4 if f["sym"] == "EUR" else 2
+        return f'<span class="mono">{num(f.get("p2"), dec2)}</span>'
 
     flow = "".join(
         f"""<tr><td><b>{esc(f['sym'])}</b></td><td>{chip(f['flag'], f['cls'])}</td>
         <td class="mono">{num(f['d_oi'], 0, True)} <span class="muted small">({pct(f['d_oi_pct'], 2)})</span></td>
-        <td class="mono">{pct(f['chg'], 2)}</td>
+        <td>{flow_px_cell(f)}</td>
         <td class="mono">{f"{f['ratio']:.2f}x" if f['ratio'] is not None else "—"} {chip(f['vlbl'], f['vcls'])}
         <div class="small muted">{vol_prev_html(f)}</div></td>
         <td class="muted">{esc(f['why'])}</td></tr>"""
@@ -498,9 +735,14 @@ def build(d):
     qa_ok = "PASS" in str(d["qa"])
     qa_chip = chip(d["qa"], "up" if qa_ok else "warn")
     ts = d["qa_ts"]
-    ts_txt = ts.strftime("%d/%m/%Y %H:%M") if isinstance(ts, datetime.datetime) else esc(ts)
-    th_now = datetime.datetime.now()
+    if isinstance(ts, datetime.datetime):
+        ts_txt = f"{ts.day}/{ts.month}/{ts.year + 543} {ts.strftime('%H:%M')} น."
+    else:
+        ts_txt = esc(str(ts or "—"))
+    th_now = datetime.datetime.now(datetime.timezone.utc).astimezone(TH_TZ)
     b_th = d["corr_th"]
+    xau_b = d.get("xau_basis")
+    basis_txt = f"{num(xau_b, 2)}" if xau_b else "—"
 
     page = f"""<!DOCTYPE html>
 <html lang="th">
@@ -516,17 +758,22 @@ def build(d):
 <header class="top">
   <div>
     <h1>COT AI <span class="dot">·</span> BOARD</h1>
-    <p class="sub">COT งวด {esc(d['cot_week'] or '—')} · ราคาถึง {esc(d['daily_latest'])} · ตรวจข้อมูล {ts_txt}</p>
+    <p class="sub">COT งวด {esc(d['cot_week'] or '—')} · ราคาถึง {esc(d['daily_latest'])} · ตรวจสูตร workbook {ts_txt}</p>
   </div>
   <div class="qa">{qa_chip}<span class="muted small">ตรวจล่าสุด</span></div>
 </header>
 
 <nav class="nav">
-  <a href="#cotidx">COT Index &amp; Z</a><a href="#assets">11 ทรัพย์สิน</a><a href="#board">กระดานคู่</a>
-  <a href="#fund">กองทุน 5</a><a href="#ia">IA เต็มตาราง</a><a href="#corr">Corr</a><a href="#charts">กราฟราคา</a><a href="#flow">Flow proxy</a>
+  <a href="#focus">ทองคำ &amp; NQ</a><a href="#cotidx">COT Index &amp; Z</a><a href="#assets">ราคา 11 ทรัพย์สิน</a>
+  <a href="#board">กระดานคู่</a><a href="#ia">IA เต็มตาราง</a><a href="#corr">Corr</a><a href="#charts">กราฟราคา</a><a href="#flow">Flow proxy</a>
 </nav>
 
-<p class="note">อัปเดตอัตโนมัติบน GitHub Actions ทั้งหน้า — COT รายสัปดาห์ (CFTC) · ราคา/กราฟรายวัน (Yahoo) · หน้าคือภาพนิ่ง ณ รอบล่าสุด · ไม่มีส่วนที่ต้องแก้มือ · anchor กระดาน: <b>{esc(d['anchor'])}</b> · cutoff |corr| {esc(d['cutoff'])}</p>
+<p class="note">อัปเดตอัตโนมัติบน GitHub Actions ทั้งหน้า (ไม่มีส่วนที่ต้องแก้มือ) · เวลาไทย: ราคา/กราฟ ทุกวัน ~12:45 น. และ ~05:30 น. จ.–ส. (หลังตลาดสหรัฐปิด) · COT งวดใหม่ เสาร์ ~08:00 น. · หน้าคือภาพนิ่ง ณ รอบ build ล่าสุด ไม่ใช่ราคาสด · anchor กระดาน: <b>{esc(d['anchor'])}</b> · cutoff |corr| {d['cutoff']:.2f}</p>
+
+<section id="focus">
+  <h2 class="sec">โฟกัสวันนี้ — ทองคำ &amp; NQ (อัตโนมัติ)</h2>
+  <div class="focus-grid">{focus}</div>
+</section>
 
 <section id="cotidx">
   <h2 class="sec">COT Index &amp; Z — มาตรวัดกองทุน (V1700 · Institutional_Analytics)</h2>
@@ -534,38 +781,33 @@ def build(d):
   <div class="idx-grid">{idx_cards}</div>
   <div class="panel" style="margin-top:10px">
     <p class="small muted" style="margin:0"><b>COT Index 46W</b> = Net ของกองทุนอยู่ตรงไหนของช่วงต่ำสุด–สูงสุด 46 สัปดาห์ (0–100): <b>≥80 = ซื้อตึงมาก</b> (เสี่ยงกลับตัวลง) · <b>≤20 = ขายตึงมาก</b> (เอนเอียงเด้งขึ้น) · 40–60 = กลาง ·
-    <b>Z 46W</b> = Net ห่างค่าเฉลี่ยกี่เท่าของ SD (|Z| ≥ 1.5 = ผิดปกติเชิงสถิติ มักเห็นก่อนจุดกลับตัว) · <b>Pctl 48W</b> = เทียบค่าอดีต 48 สัปดาห์ ·
-    <b>Comm Z</b> = ผู้ค้าจริง/เฮดจ์เจอร์: ถ้าอยู่คนละทางกับสเปกที่ตึงสุดขั้ว = เงินฉลาดสวน (สัญญาณกลับตัว) · <b>ΔNet 4W/13W</b> = เงิน Non-Commercial ไหลเข้า (+) / ออก (−) ·
-    <b>Mom 3W</b> = Net ขยับกี่ % ของ range 46W ใน 3 สัปดาห์ (±20% ขึ้นไป = ไหลแรงผิดปกติ) · ที่มา: ชีต Institutional_Analytics ใน COT_DATA.xlsx (V1700) · ธง heuristic รายสัปดาห์แบบง่ายดูที่ส่วน Flow proxy ท้ายหน้า</p>
+    <b>Z 46W</b> = Net ห่างค่าเฉลี่ยกี่เท่าของ SD (|Z| ≥ 1.5 = ผิดปกติเชิงสถิติ มักเห็นก่อนจุดกลับตัว) · <b>Comm Z</b> = ผู้ค้าจริง/เฮดจ์เจอร์: ถ้าอยู่คนละทางกับสเปกที่ตึงสุดขั้ว = เงินฉลาดสวน (สัญญาณกลับตัว) ·
+    ที่มา: ชีต Institutional_Analytics ใน COT_DATA.xlsx (V1700) · ตัวเลขเต็ม (Net, Pctl 48W, Comm Z, ΔNet 4W/13W, Δ3W) ดูที่ตาราง IA ด้านล่าง · ธง heuristic รายสัปดาห์แบบง่ายดูที่ส่วน Flow proxy ท้ายหน้า</p>
   </div>
 </section>
 
 <section id="assets">
-  <h2 class="sec">Positioning 11 ทรัพย์สิน</h2>
+  <h2 class="sec">ราคา 11 ทรัพย์สิน</h2>
   <div class="cards">{cards}</div>
+  <p class="muted small">ราคาปิดล่าสุด (ไม่ใช่ราคาสด) — ฟิวเจอร์ส/ดัชนี/สกุลเงินจาก Yahoo (ปิดวันก่อน) · ทองคำ = สปอตจาก gold-api ณ เวลา build · DXY = DX-Y.NYB · NQ100 = NQ=F (ถ้าดึงไม่ได้ใช้ ^NDX จาก daily_close.csv) · ทองในตารางนี้ใช้สปอต ไม่ใช่ GC=F</p>
 </section>
 
 <section id="board">
   <h2 class="sec">กระดานเลือกคู่เทรด TOP 10</h2>
   <div class="scroll"><table class="tbl board">
-    <thead><tr><th>#</th><th>Pair</th><th>ราคาติ๊กเกอร์</th><th>Verdict</th><th>ทิศ</th><th>%Bias</th><th>เหตุผล</th></tr></thead>
+    <thead><tr><th>#</th><th>Pair</th><th>ราคาติ๊กเกอร์</th><th>Flow 1W</th><th>%Bias</th><th>|Corr| vs anchor</th><th>Verdict</th><th>ทิศ</th><th>เหตุผล</th></tr></thead>
     <tbody>{board}</tbody></table></div>
-  <p class="muted small">ราคาติ๊กเกอร์ = ปิดล่าสุดจาก Yahoo (คู่ <span class="mono">=X</span> · ถ้าดึงไม่ได้ใช้ cross จาก <span class="mono">daily_close.csv</span>) — สถานะเทียบกับราคาล่าสุดตอน build</p>
-  <p class="muted small">{esc(d['guard'])}</p>
-</section>
-
-<section id="fund">
-  <h2 class="sec">กองทุนพูดอะไร — 5 อันดับ</h2>
-  <div class="scroll"><table class="tbl">
-    <thead><tr><th>สินทรัพย์</th><th>Index 46W</th><th>Z 46W</th><th>Comm Z</th><th>สถานะ</th><th>คำแนะนำ</th></tr></thead>
-    <tbody>{fund}</tbody></table></div>
+  <p class="muted small">{esc(guard)}</p>
+  <p class="muted small">คำนวณใหม่ทุก build ใน Python จากข้อมูล CFTC ใน workbook (ไม่พึ่งคอลัมน์สูตรที่พังใน Excel): <b>Flow 1W</b> = ΔNet NC ของสกุลเงิน base – quote (งวดล่าสุดเทียบงวดก่อน จากชีตสินทรัพย์) · <b>%Bias</b> = (Net/OI) ของ base – quote · <b>|Corr|</b> = |corr| ผลตอบแทนรายสัปดาห์ 46 สัปดาห์ของคู่เทียบ anchor ({esc(d['anchor'])}) จากราคาปิดใน COT_Weekly_Close · Verdict: AVOID เมื่อ |corr| ≥ {d['cutoff']:.2f} · TRADE LONG/SHORT เมื่อ flow กับ bias ทางเดียวกัน · WAIT เมื่อขัดกัน · XAUUSD ใช้ ΔNet(XAU) – ΔNet(USD), NQ100/OIL ใช้ ΔNet ของตัวเอง (ไม่มี bias)</p>
+  <p class="muted small">ราคาติ๊กเกอร์ = ปิดล่าสุดจาก Yahoo (คู่ <span class="mono">=X</span> · ถ้าดึงไม่ได้ใช้ cross จาก <span class="mono">daily_close.csv</span> · XAUUSD ใช้สปอต, NQ100/OIL ใช้ราคาฟิวเจอร์ส)</p>
 </section>
 
 <section id="ia">
   <h2 class="sec">Institutional Analytics — เต็มตาราง</h2>
   <div class="scroll"><table class="tbl ia">
-    <thead><tr><th>สินทรัพย์</th><th>Net NC</th><th>Index</th><th>Z</th><th>Pctl</th><th>Comm Z</th><th>Δ4W</th><th>Δ13W</th><th>Mom 3W</th><th>สถานะ</th><th>อ่านความหมาย</th></tr></thead>
+    <thead><tr><th>สินทรัพย์</th><th>Net NC</th><th>Index</th><th>Z</th><th>Pctl</th><th>Comm Z</th><th>Δ4W</th><th>Δ13W</th><th>Δ3W / ช่วง 46W</th><th>สถานะ</th><th>อ่านความหมาย</th></tr></thead>
     <tbody>{ia}</tbody></table></div>
+  <p class="muted small"><b>Δ3W / ช่วง 46W (%)</b> = Net ขยับกี่ % ของช่วง 46 สัปดาห์ใน 3 สัปดาห์ (±20% ขึ้นไป = ไหลแรงผิดปกติ · ค่าเกิน 100% = ขยับ 3 สัปดาห์แรงกว่าทั้งช่วง 46 สัปดาห์) · ΔNet 4W/13W = เงิน Non-Commercial ไหลเข้า (+) / ออก (-) เทียบช่วง 28/91 วันก่อนหน้า (±7 วัน)</p>
 </section>
 
 <section id="corr">
@@ -573,14 +815,14 @@ def build(d):
   <div class="panel">
     <div class="corr-list">{corr}</div>
     <p class="verdict-box">{esc(d['corr_summary'])}</p>
-    <p class="muted small">คำนวณใหม่ทุกครั้งที่ build จาก <span class="mono">data/daily_close.csv</span> (ผลตอบแทนรายวัน ย้อนหลัง N วัน) · เกณฑ์: |r| ≥ {esc(b_th[0])} ใช้ยืนยัน · &lt; {esc(b_th[1])} แยกทาง · Δ20D−46W ≥ {esc(b_th[2])} = regime ชั่วคราว · Correlation ไม่บอก lead-lag</p>
+    <p class="muted small">คำนวณใหม่ทุกครั้งที่ build จาก <span class="mono">data/daily_close.csv</span> (ผลตอบแทนรายวัน ย้อนหลัง N วัน · ช่วงวันที่แสดงใต้ชื่อแถว) · เกณฑ์: |r| ≥ {esc(b_th[0])} ใช้ยืนยัน · &lt; {esc(b_th[1])} แยกทาง · Δ20D–46W ≥ {esc(b_th[2])} = regime ชั่วคราว · Correlation ไม่บอก lead-lag</p>
   </div>
 </section>
 
 <section id="charts">
   <h2 class="sec">กราฟราคา + ZigZag/Fib อัตโนมัติ</h2>
   <div class="charts">{charts}</div>
-  <p class="muted small">อัปเดตอัตโนมัติจาก Yahoo ทุกวัน (แท่งเทียน + ZigZag + ไฟโบย้อนหลัง) · ไม่มีการนับเวฟด้วยมือบนบอร์ด · ทองคำแสดงเป็นสปอต (ฟิวเจอร์ส – basis สดจาก gold-api)</p>
+  <p class="muted small">อัปเดตอัตโนมัติจาก Yahoo ทุกวัน (แท่งเทียน + ZigZag + ไฟโบย้อนหลัง) · ไม่มีการนับเวฟด้วยมือบนบอร์ด · ทองคำแสดงเป็นสปอต: GC=F – basis {basis_txt} (gold-api) · W1/H1 แท่งล่าสุดเป็นเช้าวันเสาร์เวลาไทย (ปิดตลาดศุกร์ฝั่งสหรัฐ) จึงลงวันถัดจากกราฟ D1</p>
 </section>
 
 <section id="flow">
@@ -593,13 +835,13 @@ def build(d):
     <p class="small" style="margin:0 0 6px"><b>วิธีอ่าน Volume</b> — ratio = volume วันล่าสุด ÷ เฉลี่ย 20 วัน:
     <b>≥ 1.2x = หนุน</b> (นับว่ายืนยันแรง) · 0.8–1.2x = ปกติ · <b>&lt; 0.8x = เบา</b> (การขึ้น/ลงยังไม่น่าเชื่อถือ)<br>
     บรรทัดล่าง = volume ล่าสุดเทียบวันก่อนหน้า (<span class="up">▲ เพิ่ม</span> / <span class="down">▼ ลด</span>) — ดูว่า volume กำลังโตขึ้นหรือหดลง</p>
-    <p class="small muted" style="margin:0 0 6px"><b>ธงเงินflow</b> — ราคา↑+OI↑ = เงินใหม่เข้า · ราคา↑+OI↓ = short covering · ราคา↓+OI↑ = เงินใหม่ short · ราคา↓+OI↓ = long liquidation</p>
-    <p class="small muted" style="margin:0">OI/Net NC = รายสัปดาห์ (CFTC วันอังคาร ออกศุกร์) · Volume รายวัน = ETF proxy (Yahoo): GLD ทอง · QQQ NQ · USO น้ำมัน · FXE EUR (volume ฟิวเจอร์บน Yahoo มาช้าและคัดลอกค่าเก่า) · ไม่ใช่ realtime — บอกสถานะ "หลังตลาดปิด" เท่านั้น</p>
+    <p class="small muted" style="margin:0 0 6px"><b>ธงเงินflow</b> — ราคา↑+OI↑ = เงินใหม่เข้า · ราคา↑+OI↓ = short covering · ราคา↓+OI↑ = เงินใหม่ short · ราคา↓+OI↓ = long liquidation · ถ้า |ΔOI| &lt; 0.5% หรือ |ราคา 1W| &lt; 0.4% = <b>ไม่ชัด/ทรงตัว</b> (ถือเป็น noise ไม่ตีความ)</p>
+    <p class="small muted" style="margin:0">OI/Net NC = รายสัปดาห์ (CFTC วันอังคาร ออกศุกร์) · ราคา 1W ของทองคำแสดงเป็นสปอต = GC=F – basis {basis_txt} · Volume รายวัน = ETF proxy (Yahoo): GLD ทอง · QQQ NQ · USO น้ำมัน · FXE EUR (volume ฟิวเจอร์บน Yahoo มาช้าและคัดลอกค่าเก่า) · ไม่ใช่ realtime — บอกสถานะ "หลังตลาดปิด" เท่านั้น</p>
   </div>
 </section>
 
 <footer>
-  <p>ข้อมูล COT จาก CFTC · ราคา/กราฟจาก Yahoo · สร้างด้วย COT AI ({th_now.strftime('%d/%m/%Y %H:%M')})</p>
+  <p>ข้อมูล COT จาก CFTC · ราคา/กราฟจาก Yahoo · สร้างด้วย COT AI · build {th_now.day}/{th_now.month}/{th_now.year + 543} {th_now.strftime('%H:%M')} น. (เวลาไทย)</p>
   <p class="muted">เพื่อการศึกษา ไม่ใช่คำแนะนำการลงทุน · ตัวเลขเป็น snapshot ไม่ใช่ราคาสด</p>
 </footer>
 </div>
@@ -638,32 +880,33 @@ section{margin:0 0 calc(26px*var(--site-space,1))}
 .sec{margin-top:calc(26px*var(--site-space,1))}
 .panel{background:var(--site-surface);border:1px solid var(--site-border);border-radius:var(--site-radius);
   padding:calc(14px*var(--site-space,1))}
-.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
-.grid2>*{min-width:0}
-@media(max-width:900px){.grid2{grid-template-columns:1fr}}
-.plan h2{color:var(--gold);font-size:calc(16px*var(--site-type,1))}
-.plan-zones{grid-column:1/-1}
-.tbl.azone{min-width:760px}
-.tbl.azone .zone-cell{min-width:180px}
-.plan .lead{margin:0 0 6px;font-size:calc(13px*var(--site-type,1));color:var(--site-fg);background:#101822;border:1px solid var(--site-border);border-radius:8px;padding:8px 10px}
-.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}
+.focus-grid{display:grid;grid-template-columns:1.15fr 1fr;gap:12px}
+.focus-grid>*{min-width:0}
+@media(max-width:820px){.focus-grid{grid-template-columns:1fr}}
+.focus-card{background:var(--site-surface);border:1px solid var(--site-border);border-radius:var(--site-radius);padding:14px}
+.focus-card.gold{border-top:3px solid var(--gold)}
+.focus-px{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin:2px 0 2px;font-variant-numeric:tabular-nums}
+.focus-px b{font-size:calc(28px*var(--site-type,1));line-height:1.15}
+.focus-px .chg{margin:0;font-size:calc(14px*var(--site-type,1));font-weight:600}
+.focus-sub{margin:0 0 8px;color:var(--site-muted);font-size:calc(11.5px*var(--site-type,1))}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px}
 .card{background:var(--site-surface);border:1px solid var(--site-border);border-radius:var(--site-radius);padding:12px}
 .card-top{display:flex;justify-content:space-between;align-items:flex-start;gap:6px}
 .sym{font-weight:700;font-size:calc(15px*var(--site-type,1))}
 .card .sub{font-size:calc(11.5px*var(--site-type,1));color:var(--site-muted)}
 .price{font-size:calc(20px*var(--site-type,1));font-weight:700;margin-top:8px;font-variant-numeric:tabular-nums}
+.pcard .price{font-size:calc(18px*var(--site-type,1));margin-top:6px}
+.pcard .chg{margin-bottom:0}
 .code{font-size:calc(11px*var(--site-type,1));color:var(--site-muted);font-weight:400}
 .chg{font-size:calc(12px*var(--site-type,1));margin-bottom:10px;font-variant-numeric:tabular-nums}
 .chg.up{color:var(--up)} .chg.down{color:var(--down)}
 .muted{color:var(--site-muted)} .small{font-size:calc(11.5px*var(--site-type,1))}
-.meter-label{display:flex;justify-content:space-between;font-size:calc(11px*var(--site-type,1));color:var(--site-muted)}
-.meter-bar{height:6px;background:#101a25;border:1px solid var(--site-border);border-radius:999px;overflow:hidden;margin:3px 0 8px}
-.meter-bar i{display:block;height:100%;background:linear-gradient(90deg,var(--gold),#e08a3c)}
+.pos{color:var(--up)} .neg{color:var(--down)}
 .kv{display:grid;grid-template-columns:1fr 1fr;gap:2px 10px;margin:0;font-size:calc(11.5px*var(--site-type,1))}
-.kv div{display:flex;justify-content:space-between;border-bottom:1px dashed #16202c;padding:2px 0}
-.kv dt{color:var(--site-muted);margin:0} .kv dd{margin:0;font-variant-numeric:tabular-nums}
+.kv div{display:flex;justify-content:space-between;gap:8px;border-bottom:1px dashed #16202c;padding:2px 0}
+.kv dt{color:var(--site-muted);margin:0} .kv dd{margin:0;font-variant-numeric:tabular-nums;text-align:right}
 .idx-sum{background:#101822;border:1px solid var(--site-border);border-left:3px solid var(--site-accent);border-radius:8px;padding:8px 10px;margin:0 0 10px;font-size:calc(12.5px*var(--site-type,1))}
-.idx-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:10px}
+.idx-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px}
 .idx-card{background:var(--site-surface);border:1px solid var(--site-border);border-top:3px solid var(--site-border);border-radius:var(--site-radius);padding:12px}
 .idx-card.up{border-top-color:var(--up)}
 .idx-card.down{border-top-color:var(--down)}
@@ -677,7 +920,7 @@ section{margin:0 0 calc(26px*var(--site-space,1))}
   background:linear-gradient(90deg,rgba(46,163,107,.55) 0 20%,#141d29 20% 80%,rgba(229,83,75,.55) 80% 100%)}
 .idx-gauge i{position:absolute;top:-4px;width:4px;height:16px;border-radius:2px;background:#fff;box-shadow:0 0 0 1px #0b1016;transform:translateX(-50%)}
 .idx-ends{display:flex;justify-content:space-between;font-size:calc(10px*var(--site-type,1));color:var(--site-muted);margin-bottom:8px}
-.idx-flags{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 6px}
+.idx-flags{display:flex;gap:6px;flex-wrap:wrap;margin:0}
 .idx-flags:empty{display:none}
 .chip{display:inline-block;font-size:calc(10.5px*var(--site-type,1));border-radius:999px;padding:2px 8px;border:1px solid var(--site-border);white-space:nowrap}
 .chip.up{color:#d2f5e2;background:#0f2c1f;border-color:#2a6347}
@@ -691,35 +934,19 @@ section{margin:0 0 calc(26px*var(--site-space,1))}
 .tbl td{padding:7px 9px;border-bottom:1px solid #131d28;vertical-align:top}
 .tbl tr:last-child td{border-bottom:none}
 .tbl.tbl tbody tr:hover{background:#101821}
-.tbl.board{min-width:1120px}
-.tbl.board td:nth-child(5){white-space:nowrap}
-.tbl.board .zone-cell{min-width:190px}
+.tbl.board{min-width:1080px}
+.tbl.board td:nth-child(8){white-space:nowrap}
 .px{font-size:calc(13.5px*var(--site-type,1));font-weight:700}
-.zone{white-space:nowrap;font-weight:700}
-.zone-chip{display:inline-block;font-size:calc(10.5px*var(--site-type,1));border-radius:999px;padding:1px 7px;margin-left:5px;white-space:nowrap;font-family:var(--site-font);font-weight:400;vertical-align:1px}
-.zone-chip.hit{color:#0b1016;background:var(--gold);border:1px solid var(--gold);animation:zblink .8s steps(2,end) infinite}
-.zone-chip.near{color:#ffe9b8;background:#382a09;border:1px solid #7d6120;animation:zblink 1.6s steps(2,end) infinite}
-.zone-chip.far{color:var(--site-muted);background:#121b26;border:1px solid var(--site-border)}
-@keyframes zblink{0%,100%{opacity:1}50%{opacity:.25}}
-@keyframes zpulse{0%,100%{opacity:1}50%{opacity:.55}}
-.zone-alert{border:1px solid var(--site-border);border-radius:10px;padding:9px 12px;margin:0 0 10px;font-size:calc(13px*var(--site-type,1));background:#101822}
-.zone-alert.hit{border-color:var(--gold);background:#2a2110;color:#ffe9b8;animation:zpulse 1s ease-in-out infinite}
-.zone-alert.near{border-color:#7d6120;background:#1c1710;color:#ffe9b8}
-.zone-alert.far{color:var(--site-muted)}
-.hit-row td{background:rgba(212,169,78,.07)}
-@media(prefers-reduced-motion:reduce){.zone-chip.hit,.zone-chip.near,.zone-alert.hit{animation:none}}
-.tbl.ia{min-width:1080px}
+.tbl.ia{min-width:1100px}
 .tbl.flow{min-width:680px}
 .tbl.flow td:last-child{min-width:210px}
 .mono{font-family:ui-monospace,"Cascadia Mono",Consolas,monospace;font-variant-numeric:tabular-nums;white-space:nowrap}
 .up-row td:first-child{box-shadow:inset 3px 0 0 var(--up)}
 .down-row td:first-child{box-shadow:inset 3px 0 0 var(--down)}
 .warn-row td:first-child{box-shadow:inset 3px 0 0 #c99a2e}
-details{margin-top:10px;border-top:1px solid var(--site-border);padding-top:8px}
-summary{cursor:pointer;color:var(--blue);font-size:calc(12.5px*var(--site-type,1));margin-bottom:6px}
 .corr-list{display:grid;gap:6px}
-.corr-row{display:grid;grid-template-columns:200px 1fr 64px 96px;gap:8px;align-items:center;font-size:calc(12.5px*var(--site-type,1))}
-@media(max-width:720px){.corr-row{grid-template-columns:130px 1fr 58px;grid-auto-rows:auto}.corr-row .chip{grid-column:3}}
+.corr-row{display:grid;grid-template-columns:230px 1fr 64px 96px;gap:8px;align-items:center;font-size:calc(12.5px*var(--site-type,1))}
+@media(max-width:720px){.corr-row{grid-template-columns:150px 1fr 58px;grid-auto-rows:auto}.corr-row .chip{grid-column:3}}
 .corr-bar{height:8px;background:#101a25;border:1px solid var(--site-border);border-radius:999px;overflow:hidden}
 .corr-bar i{display:block;height:100%}
 .corr-bar i.up{background:var(--up)} .corr-bar i.down{background:var(--down)}
@@ -727,13 +954,6 @@ summary{cursor:pointer;color:var(--blue);font-size:calc(12.5px*var(--site-type,1
 .verdict-box{background:#1a1710;border:1px solid #4d3f1d;border-radius:8px;padding:9px 11px;margin:12px 0 6px;font-weight:600;font-size:calc(13px*var(--site-type,1))}
 .charts{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 @media(max-width:900px){.charts{grid-template-columns:1fr}}
-.ew-list{display:grid;gap:12px;margin-bottom:12px}
-.ew-head{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
-.ew-head h3{margin:0;font-size:calc(15px*var(--site-type,1));color:var(--gold);text-transform:none;letter-spacing:0}
-.ew-lead{margin:8px 0;font-size:calc(13px*var(--site-type,1));color:var(--site-fg);background:#101822;border:1px solid var(--site-border);border-radius:8px;padding:8px 10px}
-.ew-b{margin:0 0 8px;padding-left:18px;font-size:calc(12.5px*var(--site-type,1))}
-.ew-b li{margin:3px 0}
-.ew-status{background:#101821;border:1px solid var(--site-border);border-left:3px solid var(--site-accent);border-radius:8px;padding:8px 10px;margin:0 0 6px;font-size:calc(12.5px*var(--site-type,1))}
 .chart{margin:0;background:var(--site-surface);border:1px solid var(--site-border);border-radius:var(--site-radius);overflow:hidden}
 .chart img{display:block;width:100%;height:auto}
 .chart figcaption{padding:8px 10px;font-size:calc(12px*var(--site-type,1));color:var(--site-muted);border-top:1px solid var(--site-border)}
@@ -747,7 +967,11 @@ if __name__ == "__main__":
     data = load()
     apply_pair_quotes(data)
     apply_asset_quotes(data)
+    apply_basis_to_flow(data)
+    fill_board_prices(data)
     data["charts"] = render_charts()
     (DIST / "styles.css").write_text(CSS, encoding="utf-8")
     (DIST / "index.html").write_text(build(data), encoding="utf-8")
     print("built:", DIST / "index.html")
+    print("board:", [(b["pair"], b["verdict"]) for b in data["board"]])
+    print("flow:", [(f["sym"], f["flag"]) for f in data["flow"]])

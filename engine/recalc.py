@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timedelta, timezone
 
 PORT = 2002
 CHECKS = {
@@ -89,6 +90,10 @@ def main():
                         bad.append(f"{sheet}!{c}")
             if bad:
                 raise SystemExit(f"recalc left empty cells: {', '.join(bad)}")
+            # stamp the QA check in Thai time (runner clock is UTC) so the site shows one timezone
+            th = datetime.now(timezone.utc) + timedelta(hours=7)
+            stamp = f"{th.day}/{th.month}/{th.year + 543} {th.strftime('%H:%M')} น."
+            doc.Sheets.getByName("QA_Validation").getCellRangeByName("B4").setString(stamp)
             doc.store()
         finally:
             doc.close(True)
