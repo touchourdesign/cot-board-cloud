@@ -111,17 +111,17 @@ def fetch_pair_quote(pair):
 
 def apply_pair_quotes(d):
     pairs = []
-    for b in d.get("board", []):
+    for b in d.get("all_pairs", []):
         p = str(b["pair"]).upper()
-        if len(p) == 6 and p[:3] in FX and p[3:] in FX:
+        if len(p) == 6 and p[:3] in FX and p[3:] in FX and p not in pairs:
             pairs.append(p)
     if not pairs:
         return
     quotes = {}
-    with ThreadPoolExecutor(max_workers=6) as ex:
+    with ThreadPoolExecutor(max_workers=8) as ex:
         for p, (px, prev) in zip(pairs, ex.map(fetch_pair_quote, pairs)):
             quotes[p] = (px, prev)
-    for b in d["board"]:
+    for b in d["all_pairs"]:
         px, prev = quotes.get(str(b["pair"]).upper(), (None, None))
         if px:
             b["px"] = px
@@ -164,7 +164,7 @@ def apply_asset_quotes(d):
 
 def fill_board_prices(d):
     aq = d.get("asset_q") or {}
-    for b in d["board"]:
+    for b in d["all_pairs"]:
         if b.get("px") is not None:
             continue
         pair = str(b["pair"]).upper()
@@ -394,15 +394,18 @@ def compute_board(w, hist, weeks, anchor, cutoff):
             sc *= 0.2
         x["score"] = sc
     rows.sort(key=lambda x: -x["score"])
-    board = []
-    for i, x in enumerate(rows[:10], 1):
-        board.append(dict(rank=i, pair=x["pair"], flow=x["flow"], bias=x["bias"], corr=x["corr"],
-                          verdict=x["verdict"], side=x["side"], reason=x["reason"]))
+    rank = 0
+    for x in rows:
+        if x["verdict"] == "ANCHOR":
+            x["rank"] = "A"
+        else:
+            rank += 1
+            x["rank"] = rank
     meta = dict(n_avoid=sum(1 for x in rows if x["verdict"] == "AVOID"),
                 n_aligned=sum(1 for x in rows if x["verdict"] in ("TRADE LONG", "TRADE SHORT")),
                 n_wait=sum(1 for x in rows if x["verdict"] == "WAIT"),
                 universe=len(rows))
-    return board, meta
+    return rows, meta
 
 
 def load():
@@ -463,8 +466,11 @@ def load():
         weeks.append({k: wc.cell(r, c).value for k, c in hdr.items()})
         r += 1
 
-    d["board"], d["board_meta"] = compute_board(w, hist, weeks, d["anchor"], d["cutoff"])
-    for b in d["board"]:
+    all_rows, meta = compute_board(w, hist, weeks, d["anchor"], d["cutoff"])
+    d["all_pairs"] = all_rows
+    d["board"] = all_rows[:10]
+    d["board_meta"] = meta
+    for b in all_rows:
         p2 = pair_quote(b["pair"], rows[-1])
         p1 = pair_quote(b["pair"], rows[-2]) if len(rows) >= 2 else None
         b["px"] = p2
@@ -665,8 +671,7 @@ def build(d):
 
     focus = focus_card("XAU", "XAUUSD", "ทองคำ (สปอต)") + focus_card("NQ100", "NQ100", "แนสแดก 100")
 
-    board_rows = []
-    for b in d["board"]:
+    def board_row_html(b):
         pair = str(b["pair"]).upper()
         dec = 3 if pair.endswith("JPY") else 5
         px, ch = b.get("px"), b.get("px_chg")
@@ -681,7 +686,7 @@ def build(d):
         fcls = "pos" if (fl or 0) > 0 else ("neg" if (fl or 0) < 0 else "muted")
         cq = b.get("corr")
         bc = b.get("bias")
-        board_rows.append(
+        return (
             f"""<tr class="{verdict_cls(b['verdict'])}-row">
         <td class="mono">{esc(b['rank'])}</td><td><b>{esc(b['pair'])}</b></td>
         <td>{px_html}</td>
@@ -690,7 +695,12 @@ def build(d):
         <td class="mono">{num(cq, 2) if cq is not None else '—'}</td>
         <td>{chip(b['verdict'], verdict_cls(b['verdict']))}</td><td>{esc(b['side'])}</td>
         <td class="muted">{esc(b['reason'])}</td></tr>""")
-    board = "".join(board_rows)
+
+    board = "".join(board_row_html(b) for b in d["board"])
+    USD_MAJORS = ("EURUSD", "GBPUSD", "AUDUSD", "NZDUSD", "USDJPY", "USDCHF", "USDCAD")
+    usd_rows = [b for b in d["all_pairs"] if str(b["pair"]).upper() in USD_MAJORS]
+    usd_rows.sort(key=lambda b: (1 if str(b["pair"]).upper() == d["anchor"] else 0, b["rank"] if isinstance(b["rank"], int) else 999))
+    usd_table = "".join(board_row_html(b) for b in usd_rows)
     bm = d["board_meta"]
     guard = (f"anchor {d['anchor']} · corr cutoff {d['cutoff']:.2f} · คู่ทับ (AVOID) {bm['n_avoid']} คู่ · "
              f"flow+bias ทางเดียวกัน {bm['n_aligned']} คู่ · WAIT {bm['n_wait']} คู่ · จากทั้งหมด {bm['universe']} แถว")
@@ -765,7 +775,7 @@ def build(d):
 
 <nav class="nav">
   <a href="#focus">ทองคำ &amp; NQ</a><a href="#cotidx">COT Index &amp; Z</a><a href="#assets">ราคา 11 ทรัพย์สิน</a>
-  <a href="#board">กระดานคู่</a><a href="#ia">IA เต็มตาราง</a><a href="#corr">Corr</a><a href="#charts">กราฟราคา</a><a href="#flow">Flow proxy</a>
+  <a href="#board">กระดานคู่</a><a href="#usdmajors">คู่หลัก USD</a><a href="#ia">IA เต็มตาราง</a><a href="#corr">Corr</a><a href="#charts">กราฟราคา</a><a href="#flow">Flow proxy</a>
 </nav>
 
 <p class="note">อัปเดตอัตโนมัติบน GitHub Actions ทั้งหน้า (ไม่มีส่วนที่ต้องแก้มือ) · เวลาไทย: ราคา/กราฟ ทุกวัน ~12:45 น. และ ~05:30 น. จ.–ส. (หลังตลาดสหรัฐปิด) · COT งวดใหม่ เสาร์ ~08:00 น. · หน้าคือภาพนิ่ง ณ รอบ build ล่าสุด ไม่ใช่ราคาสด · anchor กระดาน: <b>{esc(d['anchor'])}</b> · cutoff |corr| {d['cutoff']:.2f}</p>
@@ -800,6 +810,14 @@ def build(d):
   <p class="muted small">{esc(guard)}</p>
   <p class="muted small">คำนวณใหม่ทุก build ใน Python จากข้อมูล CFTC ใน workbook (ไม่พึ่งคอลัมน์สูตรที่พังใน Excel): <b>Flow 1W</b> = ΔNet NC ของสกุลเงิน base – quote (งวดล่าสุดเทียบงวดก่อน จากชีตสินทรัพย์) · <b>%Bias</b> = (Net/OI) ของ base – quote · <b>|Corr|</b> = |corr| ผลตอบแทนรายสัปดาห์ 46 สัปดาห์ของคู่เทียบ anchor ({esc(d['anchor'])}) จากราคาปิดใน COT_Weekly_Close · Verdict: AVOID เมื่อ |corr| ≥ {d['cutoff']:.2f} · TRADE LONG/SHORT เมื่อ flow กับ bias ทางเดียวกัน · WAIT เมื่อขัดกัน · XAUUSD ใช้ ΔNet(XAU) – ΔNet(USD), NQ100/OIL ใช้ ΔNet ของตัวเอง (ไม่มี bias)</p>
   <p class="muted small">ราคาติ๊กเกอร์ = ปิดล่าสุดจาก Yahoo (คู่ <span class="mono">=X</span> · ถ้าดึงไม่ได้ใช้ cross จาก <span class="mono">daily_close.csv</span> · XAUUSD ใช้สปอต, NQ100/OIL ใช้ราคาฟิวเจอร์ส)</p>
+</section>
+
+<section id="usdmajors">
+  <h2 class="sec">คู่เงินหลัก USD — 7 คู่ (อัตโนมัติ)</h2>
+  <div class="scroll"><table class="tbl board">
+    <thead><tr><th>#</th><th>Pair</th><th>ราคาติ๊กเกอร์</th><th>Flow 1W</th><th>%Bias</th><th>|Corr| vs anchor</th><th>Verdict</th><th>ทิศ</th><th>เหตุผล</th></tr></thead>
+    <tbody>{usd_table}</tbody></table></div>
+  <p class="muted small">เฉพาะคู่เงินหลักที่มี USD: EURUSD · GBPUSD · AUDUSD · NZDUSD · USDJPY · USDCHF · USDCAD (anchor) · เรียงตามคะแนนความพร้อม (เลข # = อันดับจากทั้งหมด {bm['universe']} แถว) · ค่า Flow/Bias/Corr/Verdict ชุดเดียวกับกระดาน TOP 10 ด้านบน</p>
 </section>
 
 <section id="ia">
