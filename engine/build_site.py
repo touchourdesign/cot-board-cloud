@@ -419,7 +419,11 @@ def idx_card_html(c):
 
 
 def build(d):
-    cards = "".join(card_html(c, d["prices"]) for c in d["cards"])
+    card_px = dict(d["prices"])
+    aq = (d.get("asset_q") or {}).get("XAU") or {}
+    if aq.get("px"):
+        card_px["XAU"] = dict(price=aq["px"], chg=aq.get("chg"), code=aq.get("code", "สปอต"))
+    cards = "".join(card_html(c, card_px) for c in d["cards"])
 
     idx_sorted = sorted(d["cards"], key=lambda c: (0 if c["sym"] == "XAU" else (1 if c["sym"] == "NQ100" else 2)))
     idx_cards = "".join(idx_card_html(c) for c in idx_sorted)
