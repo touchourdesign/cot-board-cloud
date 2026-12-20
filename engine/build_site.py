@@ -28,6 +28,9 @@ PRICE_MAP = {"USD": ("DXY", "USD"), "EUR": ("EURUSD", "EURUSD"), "GBP": ("GBPUSD
 FX = ("USD", "EUR", "GBP", "CAD", "AUD", "NZD", "CHF", "JPY")
 ASSET_SHEETS = FX + ("XAU", "NQ100", "Oil")
 USD_MAJORS = ("EURUSD", "GBPUSD", "AUDUSD", "NZDUSD", "USDJPY", "USDCHF", "USDCAD")
+MAJOR_TABLE = USD_MAJORS + ("XAUUSD", "NQ100", "OIL", "SP500")
+CFTC_URL = "https://publicreporting.cftc.gov/resource/6dca-aqww.json"
+SP500_MKT = "E-MINI S&P 500 - CHICAGO MERCANTILE EXCHANGE"
 TH_TZ = datetime.timezone(datetime.timedelta(hours=7))
 
 
@@ -108,6 +111,63 @@ def fetch_yahoo_last(yh_sym):
 def fetch_pair_quote(pair):
     """Last daily-bar close from Yahoo for FX pair (e.g. AUDNZD=X) -> (last, prev)."""
     return fetch_yahoo_last(pair + "=X")
+
+
+def fetch_cftc_sp500():
+    """Latest 2 weekly legacy COT rows (E-mini S&P 500): date, OI, NC net."""
+    q = {"$where": f"market_and_exchange_names='{SP500_MKT}'",
+         "$select": ("report_date_as_yyyy_mm_dd,open_interest_all,"
+                     "noncomm_positions_long_all,noncomm_positions_short_all"),
+         "$order": "report_date_as_yyyy_mm_dd DESC", "$limit": 2}
+    req = urllib.request.Request(CFTC_URL + "?" + urllib.parse.urlencode(q),
+                                 headers={"User-Agent": "Mozilla/5.0"})
+    data = json.load(urllib.request.urlopen(req, timeout=30))
+    out = []
+    for r in data:
+        out.append(dict(date=r["report_date_as_yyyy_mm_dd"][:10],
+                        oi=float(r["open_interest_all"]),
+                        net=float(r["noncomm_positions_long_all"]) - float(r["noncomm_positions_short_all"])))
+    return out
+
+
+def fetch_yahoo_daily(sym, rng="2y"):
+    url = ("https://query1.finance.yahoo.com/v8/finance/chart/"
+           f"{urllib.parse.quote(sym)}?interval=1d&range={rng}")
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    res = json.load(urllib.request.urlopen(req, timeout=40))["chart"]["result"][0]
+    q = res["indicators"]["quote"][0]
+    out = {}
+    for i, t in enumerate(res["timestamp"]):
+        c = q["close"][i]
+        if c is not None:
+            out[datetime.datetime.fromtimestamp(t, datetime.timezone.utc).date()] = float(c)
+    return out
+
+
+def sp500_corr(anchor, weeks, pxmap, n=46):
+    """46 weekly returns of ES=F vs anchor, aligned on COT report dates."""
+    def close_on(d):
+        for k in range(6):
+            dd = d - datetime.timedelta(days=k)
+            if dd in pxmap:
+                return pxmap[dd]
+        return None
+    ser = []
+    for row in weeks:
+        rd = row.get("Report_Date")
+        if isinstance(rd, datetime.datetime):
+            rd = rd.date()
+        if not isinstance(rd, datetime.date):
+            continue
+        a = pair_quote(anchor, row)
+        c = close_on(rd)
+        if a and c:
+            ser.append((rd, c, a))
+    ser = ser[:n + 1]
+    if len(ser) < 31:
+        return None
+    ser.reverse()
+    return corr(rets([c for _, c, _ in ser], n), rets([a for _, _, a in ser], n))
 
 
 def apply_pair_quotes(d):
@@ -323,8 +383,8 @@ def vol_prev_html(f):
             f'<span class="{cls}">{arrow} {c:+.1f}%</span>')
 
 
-def compute_board(w, hist, weeks, anchor, cutoff):
-    """Recompute TOP-10 board in Python (flow push / bias / corr vs anchor / verdict)."""
+def compute_board(w, hist, weeks, anchor, cutoff, extras=None):
+    """Recompute board in Python (flow push / bias / corr vs anchor / verdict)."""
 
     def bias_of(sym):
         h = hist.get(sym) or []
@@ -333,6 +393,37 @@ def compute_board(w, hist, weeks, anchor, cutoff):
     def dnet_of(sym):
         h = hist.get(sym) or []
         return (h[0]["net"] - h[1]["net"]) if len(h) >= 2 else None
+
+    def judge(pair, flow, bias, cc):
+        if pair == anchor:
+            verdict = "ANCHOR"
+        elif cc is not None and cc >= cutoff:
+            verdict = "AVOID"
+        elif flow is not None and flow > 0 and bias is not None and bias > 0:
+            verdict = "TRADE LONG"
+        elif flow is not None and flow < 0 and bias is not None and bias < 0:
+            verdict = "TRADE SHORT"
+        elif bias is None and flow is not None and flow > 0:
+            verdict = "LONG (flow)"
+        elif bias is None and flow is not None and flow < 0:
+            verdict = "SHORT (flow)"
+        else:
+            verdict = "WAIT"
+        if verdict == "ANCHOR":
+            reason = "ไม้หลัก (anchor) — ใช้เป็นตัวเทียบ |corr|"
+        elif verdict == "AVOID":
+            reason = f"corr {cc:.2f} ≥ {cutoff:.2f} — ทับ/สวน anchor"
+        elif verdict in ("TRADE LONG", "TRADE SHORT"):
+            reason = "flow + bias ทางเดียวกัน — รอ trigger ราคา"
+        elif verdict in ("LONG (flow)", "SHORT (flow)"):
+            reason = "flow เดี่ยว (ไม่มี bias) — ยืนยันด้วยกราฟ"
+        elif flow is not None and bias is not None:
+            reason = "flow ขัด bias — รอให้ตรงกัน"
+        else:
+            reason = "ข้อมูลไม่พอ — รองวดถัดไป"
+        side = "↑ LONG" if "LONG" in verdict else ("↓ SHORT" if "SHORT" in verdict else "—")
+        return dict(pair=pair, flow=flow, bias=bias, corr=cc, verdict=verdict,
+                    side=side, reason=reason, score=None)
 
     def leg(ccy, row):
         ccy = str(ccy or "")
@@ -378,42 +469,20 @@ def compute_board(w, hist, weeks, anchor, cutoff):
         flow = (fb - fq) if (fb is not None and fq is not None) else None
         bb = bias_of(base)
         bq = bias_of(quote) if quote else None
-        bias = (bb - bq) if (bb is not None and bq is not None) else None
+        if quote:
+            bias = (bb - bq) if (bb is not None and bq is not None) else None
+        else:
+            bias = bb
         cval = None
         ser = [(d_, p_) for d_, p_ in closes(base, quote) if d_ in anc_map]
         if len(ser) >= 30:
             asc = list(reversed(ser))
             cval = corr(wret([p_ for _, p_ in asc]), wret([anc_map[d_] for d_, _ in asc]))
         cc = abs(cval) if cval is not None else None
-        if pair == anchor:
-            verdict = "ANCHOR"
-        elif cc is not None and cc >= cutoff:
-            verdict = "AVOID"
-        elif flow is not None and flow > 0 and bias is not None and bias > 0:
-            verdict = "TRADE LONG"
-        elif flow is not None and flow < 0 and bias is not None and bias < 0:
-            verdict = "TRADE SHORT"
-        elif bias is None and flow is not None and flow > 0:
-            verdict = "LONG (flow)"
-        elif bias is None and flow is not None and flow < 0:
-            verdict = "SHORT (flow)"
-        else:
-            verdict = "WAIT"
-        if verdict == "ANCHOR":
-            reason = "ไม้หลัก (anchor) — ใช้เป็นตัวเทียบ |corr|"
-        elif verdict == "AVOID":
-            reason = f"corr {cc:.2f} ≥ {cutoff:.2f} — ทับ/สวน anchor"
-        elif verdict in ("TRADE LONG", "TRADE SHORT"):
-            reason = "flow + bias ทางเดียวกัน — รอ trigger ราคา"
-        elif verdict in ("LONG (flow)", "SHORT (flow)"):
-            reason = "flow เดี่ยว (ไม่มี bias) — ยืนยันด้วยกราฟ"
-        elif flow is not None and bias is not None:
-            reason = "flow ขัด bias — รอให้ตรงกัน"
-        else:
-            reason = "ข้อมูลไม่พอ — รองวดถัดไป"
-        side = "↑ LONG" if "LONG" in verdict else ("↓ SHORT" if "SHORT" in verdict else "—")
-        rows.append(dict(pair=pair, flow=flow, bias=bias, corr=cc, verdict=verdict,
-                         side=side, reason=reason, score=None))
+        rows.append(judge(pair, flow, bias, cc))
+
+    for ex in extras or []:
+        rows.append(judge(ex["pair"], ex.get("flow"), ex.get("bias"), ex.get("corr")))
 
     t2 = max((abs(x["flow"]) for x in rows if x["flow"] is not None), default=0) or 1.0
     t3 = max((abs(x["bias"]) for x in rows if x["bias"] is not None), default=0) or 1.0
@@ -504,7 +573,23 @@ def load():
         weeks.append({k: wc.cell(r, c).value for k, c in hdr.items()})
         r += 1
 
-    all_rows, meta = compute_board(w, hist, weeks, d["anchor"], d["cutoff"])
+    # SP500 (E-mini S&P 500): not in the workbook -> CFTC legacy COT + Yahoo ES=F
+    extras, d["sp500"] = [], None
+    try:
+        cot = fetch_cftc_sp500()
+        if len(cot) >= 2:
+            pxmap = fetch_yahoo_daily("ES=F", "2y")
+            cc = sp500_corr(d["anchor"], weeks, pxmap) if pxmap else None
+            extras.append(dict(pair="SP500", flow=cot[0]["net"] - cot[1]["net"],
+                               bias=(cot[0]["net"] / cot[0]["oi"]) if cot[0].get("oi") else None,
+                               corr=(abs(cc) if cc is not None else None)))
+            ds = sorted(pxmap)
+            if len(ds) >= 2:
+                d["sp500"] = dict(report=cot[0]["date"], px=pxmap[ds[-1]], prev=pxmap[ds[-2]])
+    except Exception as e:
+        print("sp500 skip:", e)
+
+    all_rows, meta = compute_board(w, hist, weeks, d["anchor"], d["cutoff"], extras)
     d["all_pairs"] = all_rows
     d["board"] = all_rows[:10]
     d["board_meta"] = meta
@@ -513,6 +598,10 @@ def load():
         p1 = pair_quote(b["pair"], rows[-2]) if len(rows) >= 2 else None
         b["px"] = p2
         b["px_chg"] = ((p2 / p1 - 1) * 100) if (p2 and p1) else None
+        if b["pair"] == "SP500" and d.get("sp500"):
+            sp = d["sp500"]
+            b["px"] = sp["px"]
+            b["px_chg"] = ((sp["px"] / sp["prev"] - 1) * 100) if sp.get("prev") else None
 
     ia = w["Institutional_Analytics"]
     d["cards"] = []
@@ -712,7 +801,7 @@ def build(d):
 
     def board_row_html(b):
         pair = str(b["pair"]).upper()
-        dec = 3 if pair.endswith("JPY") else 5
+        dec = 3 if pair.endswith("JPY") else (2 if pair in ("XAUUSD", "NQ100", "OIL", "SP500") else 5)
         px, ch = b.get("px"), b.get("px_chg")
         if px is not None:
             ccls = "up" if (ch or 0) > 0 else ("down" if (ch or 0) < 0 else "muted")
@@ -736,7 +825,7 @@ def build(d):
         <td class="muted">{esc(b['reason'])}</td></tr>""")
 
     board = "".join(board_row_html(b) for b in d["board"])
-    usd_rows = [b for b in d["all_pairs"] if str(b["pair"]).upper() in USD_MAJORS]
+    usd_rows = [b for b in d["all_pairs"] if str(b["pair"]).upper() in MAJOR_TABLE]
     usd_rows.sort(key=lambda b: (1 if str(b["pair"]).upper() == d["anchor"] else 0, b["rank"] if isinstance(b["rank"], int) else 999))
     usd_table = "".join(board_row_html(b) for b in usd_rows)
     bm = d["board_meta"]
@@ -834,7 +923,7 @@ def build(d):
 
 <nav class="nav">
   <a href="#focus">ทองคำ &amp; NQ</a><a href="#cotidx">COT Index &amp; Z</a><a href="#assets">ราคา 11 ทรัพย์สิน</a>
-  <a href="#board">กระดานคู่</a><a href="#usdmajors">คู่หลัก USD</a><a href="#ia">IA เต็มตาราง</a><a href="#corr">Corr</a><a href="#charts">กราฟราคา</a><a href="#flow">Flow proxy</a>
+  <a href="#board">กระดานคู่</a><a href="#usdmajors">คู่หลัก USD + XAU/NQ/OIL/SP500</a><a href="#ia">IA เต็มตาราง</a><a href="#corr">Corr</a><a href="#charts">กราฟราคา</a><a href="#flow">Flow proxy</a>
 </nav>
 
 <p class="note">อัปเดตอัตโนมัติบน GitHub Actions ทั้งหน้า (ไม่มีส่วนที่ต้องแก้มือ) · เวลาไทย: ราคา/กราฟ ทุกวัน ~12:45 น. และ ~05:30 น. จ.–ส. (หลังตลาดสหรัฐปิด) · COT งวดใหม่ เสาร์ ~08:00 น. · หน้าคือภาพนิ่ง ณ รอบ build ล่าสุด ไม่ใช่ราคาสด · anchor กระดาน: <b>{esc(d['anchor'])}</b> · cutoff |corr| {d['cutoff']:.2f}</p>
@@ -872,11 +961,11 @@ def build(d):
 </section>
 
 <section id="usdmajors">
-  <h2 class="sec">คู่เงินหลัก USD — 7 คู่ (อัตโนมัติ)</h2>
+  <h2 class="sec">คู่เงินหลัก USD 7 คู่ + XAU · NQ · OIL · SP500 (อัตโนมัติ)</h2>
   <div class="scroll"><table class="tbl board">
     <thead><tr><th>#</th><th>Pair</th><th>ราคาติ๊กเกอร์</th><th>Flow 1W</th><th>%Bias</th><th>|Corr| vs anchor</th><th>Verdict</th><th>ทิศ</th><th>เหตุผล</th></tr></thead>
     <tbody>{usd_table}</tbody></table></div>
-  <p class="muted small">เฉพาะคู่เงินหลักที่มี USD: EURUSD · GBPUSD · AUDUSD · NZDUSD · USDJPY · USDCHF · USDCAD (anchor) · เรียงตามคะแนนความพร้อม (เลข # = อันดับจากทั้งหมด {bm['universe']} แถว) · ค่า Flow/Bias/Corr/Verdict ชุดเดียวกับกระดาน TOP 10 ด้านบน</p>
+  <p class="muted small">คู่เงินหลักที่มี USD: EURUSD · GBPUSD · AUDUSD · NZDUSD · USDJPY · USDCHF · USDCAD (anchor) + สินทรัพย์: XAUUSD (ทองคำ สปอต) · NQ100 · OIL · SP500 (E-mini S&P 500 — CFTC COT + ES=F จาก Yahoo; ไม่อยู่ในเวิร์กบุ๊ก ดึงอัตโนมัติทุก build) · %Bias ของ NQ100/OIL/SP500 = Net/OI ของตัวเอง (ไม่มีขา quote) · เรียงตามคะแนนความพร้อม (เลข # = อันดับจากทั้งหมด {bm['universe']} แถว) · ค่า Flow/Bias/Corr/Verdict ชุดเดียวกับกระดาน TOP 10 ด้านบน</p>
 </section>
 
 <section id="ia">
