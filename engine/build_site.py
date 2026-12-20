@@ -32,6 +32,63 @@ MAJOR_TABLE = USD_MAJORS + ("XAUUSD", "NQ100", "OIL", "SP500")
 CFTC_URL = "https://publicreporting.cftc.gov/resource/6dca-aqww.json"
 SP500_MKT = "E-MINI S&P 500 - CHICAGO MERCANTILE EXCHANGE"
 TH_TZ = datetime.timezone(datetime.timedelta(hours=7))
+TRIGGER_URL = ""  # Cloudflare Worker URL for the manual update button (set after Worker deploy)
+
+UPDATE_JS = """(function () {
+  var TRIGGER = "__TRIGGER_URL__";
+  var btn = document.getElementById("updBtn");
+  var msg = document.getElementById("updMsg");
+  if (!btn || !msg) return;
+  var meta = document.querySelector('meta[name="build"]');
+  var cur = meta ? meta.getAttribute("content") : "";
+  function say(t, cls) { msg.textContent = t; msg.className = "upd-msg" + (cls ? " " + cls : ""); }
+  function fetchBuild(cb) {
+    fetch("index.html?cb=" + Date.now(), { cache: "no-store" })
+      .then(function (r) { return r.text(); })
+      .then(function (t) {
+        var m = t.match(/<meta name="build" content="([^"]*)"/);
+        cb(m ? m[1] : "");
+      })
+      .catch(function () { cb(""); });
+  }
+  function poll(start) {
+    fetchBuild(function (b) {
+      if (b && b !== cur) {
+        say("มี build ใหม่ - กำลังโหลด...", "ok");
+        location.href = location.pathname + "?u=" + Date.now();
+        return;
+      }
+      if (Date.now() - start > 330000) {
+        btn.disabled = false;
+        btn.classList.remove("busy");
+        say("ยังไม่เสร็จ - รออีกสักครู่แล้วกดใหม่", "warn");
+        return;
+      }
+      setTimeout(function () { poll(start); }, 8000);
+    });
+  }
+  btn.addEventListener("click", function () {
+    if (btn.disabled) return;
+    if (!TRIGGER) { say("ยังไม่ได้ตั้งค่า Worker", "warn"); return; }
+    btn.disabled = true;
+    btn.classList.add("busy");
+    say("กำลังสั่ง build...", "");
+    fetch(TRIGGER, { method: "POST" })
+      .then(function (r) { return r.json().catch(function () { return { ok: false }; }); })
+      .then(function (j) {
+        if (j.ok) { say("ส่งคำสั่งแล้ว - รอ build ~1-2 นาที", "ok"); poll(Date.now()); }
+        else if (j.error === "cooldown") { say("เพิ่งสั่งไป - รอ build ~1-2 นาที", "ok"); poll(Date.now()); }
+        else {
+          btn.disabled = false; btn.classList.remove("busy");
+          say("สั่งไม่สำเร็จ (" + (j.error || "error") + ")", "warn");
+        }
+      })
+      .catch(function () {
+        btn.disabled = false; btn.classList.remove("busy");
+        say("เชื่อมต่อไม่ได้", "warn");
+      });
+  });
+})();"""
 
 
 def th_date(d):
@@ -907,6 +964,8 @@ def build(d):
     b_th = d["corr_th"]
     xau_b = d.get("xau_basis")
     basis_txt = f"{num(xau_b, 2)}" if xau_b else "—"
+    bmark = f"{th_now.day}/{th_now.month}/{th_now.year + 543} {th_now.strftime('%H:%M')}"
+    upd_js = UPDATE_JS.replace("__TRIGGER_URL__", TRIGGER_URL)
 
     page = f"""<!DOCTYPE html>
 <html lang="th">
@@ -914,6 +973,7 @@ def build(d):
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0b1016">
+<meta name="build" content="{bmark}">
 <title>COT AI Board — กระดานเทรด</title>
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -924,7 +984,9 @@ def build(d):
     <h1>COT AI <span class="dot">·</span> BOARD</h1>
     <p class="sub">COT งวด {esc(d['cot_week'] or '—')} · ราคาถึง {esc(d['daily_latest'])} · ตรวจสูตร workbook {ts_txt}</p>
   </div>
-  <div class="qa">{qa_chip}<span class="muted small">ตรวจล่าสุด</span></div>
+  <div class="qa">{qa_chip}<span class="muted small">ตรวจล่าสุด</span>
+    <div class="upd"><button id="updBtn" type="button" aria-label="สั่งอัปเดตบอร์ดเดี๋ยวนี้">อัปเดตเลย</button><span id="updMsg" class="upd-msg"></span></div>
+  </div>
 </header>
 
 <nav class="nav">
@@ -1022,6 +1084,7 @@ def build(d):
   <p class="muted">เพื่อการศึกษา ไม่ใช่คำแนะนำการลงทุน · ตัวเลขเป็น snapshot ไม่ใช่ราคาสด</p>
 </footer>
 </div>
+<script>{upd_js}</script>
 </body>
 </html>"""
     return page
@@ -1048,6 +1111,13 @@ h3{font-size:calc(13px*var(--site-type,1));margin:14px 0 6px;color:var(--site-mu
 .sub{margin:0;color:var(--site-muted);font-size:calc(12.5px*var(--site-type,1))}
 .top{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap;margin-bottom:calc(12px*var(--site-space,1))}
 .qa{display:flex;flex-direction:column;align-items:flex-end;gap:4px}
+.upd{margin-top:6px;display:flex;flex-direction:column;align-items:flex-end;gap:4px}
+.upd button{font-family:inherit;font-size:calc(13px*var(--site-type,1));font-weight:700;color:var(--site-on-accent);background:var(--site-accent);border:0;border-radius:999px;padding:8px 18px;min-height:38px;cursor:pointer;display:inline-flex;align-items:center;gap:7px}
+.upd button:disabled{opacity:.65;cursor:default}
+.upd button.busy::before{content:"";width:12px;height:12px;border:2px solid rgba(11,16,22,.35);border-top-color:#0b1016;border-radius:50%;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.upd-msg{font-size:calc(11.5px*var(--site-type,1));color:var(--site-muted);text-align:right;max-width:230px}
+.upd-msg.ok{color:var(--up)} .upd-msg.warn{color:#e08a3c}
 .nav{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 calc(12px*var(--site-space,1));font-size:calc(12.5px*var(--site-type,1))}
 .nav a{background:var(--site-surface);border:1px solid var(--site-border);border-radius:999px;padding:4px 11px;color:var(--site-fg);transition:border-color calc(180ms*var(--site-motion,1))}
 .nav a:hover{border-color:var(--site-accent)}
