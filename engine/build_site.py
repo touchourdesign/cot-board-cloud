@@ -847,10 +847,16 @@ def build(d):
         <div>{chip(r['verdict'], 'up' if r['verdict'] == 'ตามกันชัด' else ('warn' if r['verdict'] == 'ปานกลาง' else 'neutral'))}</div></div>"""
         for r in d["corr"])
 
+    def th_iso(v):
+        try:
+            return th_date(datetime.date.fromisoformat(str(v)))
+        except ValueError:
+            return str(v or "—")
+
     charts = "".join(
         f"""<figure class="chart"><a href="{c['file']}" target="_blank" rel="noopener">
         <img src="{c['file']}" alt="{esc(c['cap'])}" loading="lazy"></a>
-        <figcaption>{esc(c['cap'])} · ปิด {esc(c['meta']['last_date'])} (เวลาไทย)</figcaption></figure>"""
+        <figcaption>{esc(c['cap'])} · ปิด {esc(th_iso(c['meta']['last_date']))} (เวลาไทย)</figcaption></figure>"""
         for c in d["charts"])
 
     def flow_px_cell(f):
