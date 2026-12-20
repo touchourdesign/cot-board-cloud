@@ -27,6 +27,7 @@ PRICE_MAP = {"USD": ("DXY", "USD"), "EUR": ("EURUSD", "EURUSD"), "GBP": ("GBPUSD
              "XAU": ("GC=F", "XAU"), "NQ100": ("^NDX", "NQ100"), "Oil": ("CL=F", "Oil")}
 FX = ("USD", "EUR", "GBP", "CAD", "AUD", "NZD", "CHF", "JPY")
 ASSET_SHEETS = FX + ("XAU", "NQ100", "Oil")
+USD_MAJORS = ("EURUSD", "GBPUSD", "AUDUSD", "NZDUSD", "USDJPY", "USDCHF", "USDCAD")
 TH_TZ = datetime.timezone(datetime.timedelta(hours=7))
 
 
@@ -269,6 +270,43 @@ def flow_stats(w, rows):
             ratio=ratio, vlbl=vlbl, vcls=vcls,
             v_last=v_last, v_prev=v_prev, v_chg=v_chg,
         ))
+    return out
+
+
+def flow_pairs_stats(dnet, hist, rows):
+    """USD majors: weekly fund-flow push = dNet(base) - dNet(quote), price 1W."""
+    out = []
+    if len(rows) < 6:
+        return out
+    for pair in USD_MAJORS:
+        base, quote = pair[:3], pair[3:]
+        fb, fq = dnet.get(base), dnet.get(quote)
+        flow = (fb - fq) if (fb is not None and fq is not None) else None
+        oi_b = (hist.get(base) or [{}])[0].get("oi")
+        oi_q = (hist.get(quote) or [{}])[0].get("oi")
+        pair_oi = (oi_b + oi_q) if (oi_b and oi_q) else None
+        flow_pct = (flow / pair_oi * 100) if (flow is not None and pair_oi) else None
+        p2, p5 = pair_quote(pair, rows[-1]), pair_quote(pair, rows[-6])
+        chg = ((p2 / p5 - 1) * 100) if (p2 and p5) else None
+        weak = flow is None or chg is None or flow_pct is None or abs(flow_pct) < TH_OI
+        if weak:
+            flag, cls = "ไม่ชัด/ทรงตัว", "neutral"
+            why = (f"Flow เปลี่ยนน้อย (เกณฑ์ |Flow| ≥ {TH_OI}% ของ OI สองขารวม) "
+                   "— ยังไม่ชัดว่าเงินเข้า/ออก")
+        elif chg > 0 and flow > 0:
+            flag, cls = f"เงินเข้า {base}", "up"
+            why = f"ราคาขึ้น + long {base} เทียบ {quote} เพิ่ม — เงินใหม่หนุนขึ้น"
+        elif chg > 0:
+            flag, cls = "Short covering", "warn"
+            why = f"ราคาขึ้น แต่ long {base} เทียบ {quote} ลด — ปิด short ดันราคา ไม่ใช่เงินใหม่"
+        elif flow > 0:
+            flag, cls = f"long {base} รับของ", "warn"
+            why = f"ราคาลง แต่ long {base} เทียบ {quote} เพิ่ม — มีคนรับของ (สวนทาง)"
+        else:
+            flag, cls = f"เงินออก {base}", "down"
+            why = f"ราคาลง + long {base} เทียบ {quote} ลด — เงินออก/กดลง"
+        out.append(dict(pair=pair, base=base, quote=quote, flow=flow, flow_pct=flow_pct,
+                        fb=fb, fq=fq, px=p2, prev1w=p5, chg=chg, flag=flag, cls=cls, why=why))
     return out
 
 
@@ -516,6 +554,7 @@ def load():
         d["corr_summary"] = f"สรุป: {head} · เส้นฐาน 46W = {v46:.2f} · Δ20D–46W = {v20 - v46:+.2f}"
     d["corr_th"] = th
     d["flow"] = flow_stats(w, rows)
+    d["flow_pairs"] = flow_pairs_stats(d["dnet"], hist, rows)
     w.close()
     return d
 
@@ -697,7 +736,6 @@ def build(d):
         <td class="muted">{esc(b['reason'])}</td></tr>""")
 
     board = "".join(board_row_html(b) for b in d["board"])
-    USD_MAJORS = ("EURUSD", "GBPUSD", "AUDUSD", "NZDUSD", "USDJPY", "USDCHF", "USDCAD")
     usd_rows = [b for b in d["all_pairs"] if str(b["pair"]).upper() in USD_MAJORS]
     usd_rows.sort(key=lambda b: (1 if str(b["pair"]).upper() == d["anchor"] else 0, b["rank"] if isinstance(b["rank"], int) else 999))
     usd_table = "".join(board_row_html(b) for b in usd_rows)
@@ -741,6 +779,27 @@ def build(d):
         <div class="small muted">{vol_prev_html(f)}</div></td>
         <td class="muted">{esc(f['why'])}</td></tr>"""
         for f in d["flow"])
+
+    def flow_pair_row(f):
+        dec = 3 if f["pair"].endswith("JPY") else 5
+        p2, ch = f.get("px"), f.get("chg")
+        if p2 is not None:
+            ccls = "up" if (ch or 0) > 0 else ("down" if (ch or 0) < 0 else "muted")
+            pxh = (f'<span class="mono">{num(p2, dec)}</span>'
+                   f'<div class="small {ccls}">{pct(ch, 2)} <span class="muted">1W</span></div>')
+        else:
+            pxh = '<span class="muted">—</span>'
+        legs = ""
+        if f.get("fb") is not None and f.get("fq") is not None:
+            legs = (f'<div class="small muted">{esc(f["base"])} {num(f["fb"], 0, True)} · '
+                    f'{esc(f["quote"])} {num(f["fq"], 0, True)}</div>')
+        fcls = "pos" if (f.get("flow") or 0) > 0 else ("neg" if (f.get("flow") or 0) < 0 else "muted")
+        return f"""<tr><td><b>{esc(f['pair'])}</b></td><td>{chip(f['flag'], f['cls'])}</td>
+        <td class="mono {fcls}">{num(f['flow'], 0, True)} <span class="muted small">({pct(f['flow_pct'], 2)} OI 2 ขา)</span>{legs}</td>
+        <td>{pxh}</td>
+        <td class="muted">{esc(f['why'])}</td></tr>"""
+
+    flow_pairs = "".join(flow_pair_row(f) for f in d.get("flow_pairs") or [])
 
     qa_ok = "PASS" in str(d["qa"])
     qa_chip = chip(d["qa"], "up" if qa_ok else "warn")
@@ -844,16 +903,21 @@ def build(d):
 </section>
 
 <section id="flow">
-  <h2 class="sec">Flow proxy — เงินเข้า/ออก 4 สินทรัพย์ (ตัวเสริม · heuristic สั้น ๆ)</h2>
+  <h2 class="sec">Flow proxy — เงินเข้า/ออก 4 สินทรัพย์ + คู่หลัก USD (ตัวเสริม · heuristic สั้น ๆ)</h2>
   <p class="muted small" style="margin:0 0 8px">ธงด้านล่างเป็นกฎเร็ว ๆ จาก OI + ราคารายสัปดาห์ (ไม่ใช่ตัวชี้วัดหลัก) — ตัววัดกองทุนจริงดูที่ <a href="#cotidx">COT Index &amp; Z</a> ด้านบน</p>
   <div class="scroll"><table class="tbl flow">
     <thead><tr><th>สินทรัพย์</th><th>Flow สัปดาห์</th><th>ΔOI (สัปดาห์)</th><th>ราคา 1W</th><th>Volume / เฉลี่ย 20D</th><th>อ่านว่า</th></tr></thead>
     <tbody>{flow}</tbody></table></div>
+  <h3>คู่เงินหลัก USD — เงินเข้า/ออก 7 คู่</h3>
+  <div class="scroll"><table class="tbl flow">
+    <thead><tr><th>คู่</th><th>Flow สัปดาห์</th><th>ΔFlow 1W (สัญญา)</th><th>ราคา 1W</th><th>อ่านว่า</th></tr></thead>
+    <tbody>{flow_pairs}</tbody></table></div>
   <div class="panel" style="margin-top:10px">
     <p class="small" style="margin:0 0 6px"><b>วิธีอ่าน Volume</b> — ratio = volume วันล่าสุด ÷ เฉลี่ย 20 วัน:
     <b>≥ 1.2x = หนุน</b> (นับว่ายืนยันแรง) · 0.8–1.2x = ปกติ · <b>&lt; 0.8x = เบา</b> (การขึ้น/ลงยังไม่น่าเชื่อถือ)<br>
     บรรทัดล่าง = volume ล่าสุดเทียบวันก่อนหน้า (<span class="up">▲ เพิ่ม</span> / <span class="down">▼ ลด</span>) — ดูว่า volume กำลังโตขึ้นหรือหดลง</p>
     <p class="small muted" style="margin:0 0 6px"><b>ธงเงินflow</b> — ราคา↑+OI↑ = เงินใหม่เข้า · ราคา↑+OI↓ = short covering · ราคา↓+OI↑ = เงินใหม่ short · ราคา↓+OI↓ = long liquidation · ถ้า |ΔOI| &lt; 0.5% หรือ |ราคา 1W| &lt; 0.4% = <b>ไม่ชัด/ทรงตัว</b> (ถือเป็น noise ไม่ตีความ)</p>
+    <p class="small muted" style="margin:0 0 6px"><b>คู่เงินหลัก USD</b> — Flow 1W = ΔNet long กองทุนของ base ลบ quote (CFTC รายสัปดาห์ เช่น EURUSD = ΔNet EUR – ΔNet USD) · flow บวก = กองทุนเพิ่ม long base (หนุนคู่ขึ้น) · ลบ = ลด long base/หนุน quote (กดคู่ลง) · บรรทัดล่างโชว์ ΔNet แต่ละขา · "(..% OI 2 ขา)" = flow คิดเป็น % ของ OI สองสกุลรวม · เกณฑ์ไม่ชัด: |Flow| &lt; 0.5% ของ OI สองขารวม (ไม่ใช้เกณฑ์ราคา) · ราคา 1W = ปิดล่าสุดเทียบ 5 วันทำการก่อน (daily_close.csv) · ไม่มี volume proxy รายคู่</p>
     <p class="small muted" style="margin:0">OI/Net NC = รายสัปดาห์ (CFTC วันอังคาร ออกศุกร์) · ราคา 1W ของทองคำแสดงเป็นสปอต = GC=F – basis {basis_txt} · Volume รายวัน = ETF proxy (Yahoo): GLD ทอง · QQQ NQ · USO น้ำมัน · FXE EUR (volume ฟิวเจอร์บน Yahoo มาช้าและคัดลอกค่าเก่า) · ไม่ใช่ realtime — บอกสถานะ "หลังตลาดปิด" เท่านั้น</p>
   </div>
 </section>
