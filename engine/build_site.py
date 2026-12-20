@@ -451,9 +451,8 @@ def build(d):
         <td class="mono">{esc(b['rank'])}</td><td><b>{esc(b['pair'])}</b></td>
         <td>{px_html}</td>
         <td>{chip(b['verdict'], verdict_cls(b['verdict']))}</td><td>{esc(b['side'])}</td>
-        <td class="mono">{num(b['flow'], 0, True)}</td><td class="mono">{num(b['bias'], 3, True)}</td>
-        <td class="mono">{num(abs(float(b['corr'])), 2) if b['corr'] is not None else "—"}</td>
-        <td>{esc(b['status'])}</td><td class="muted">{esc(b['reason'])}</td></tr>""")
+        <td class="mono">{num(b['bias'], 3, True)}</td>
+        <td class="muted">{esc(b['reason'])}</td></tr>""")
     board = "".join(board_rows)
 
     fund = "".join(
@@ -545,7 +544,7 @@ def build(d):
 <section id="board">
   <h2 class="sec">กระดานเลือกคู่เทรด TOP 10</h2>
   <div class="scroll"><table class="tbl board">
-    <thead><tr><th>#</th><th>Pair</th><th>ราคาติ๊กเกอร์</th><th>Verdict</th><th>ทิศ</th><th>Flow 1W</th><th>%Bias</th><th>|Corr|</th><th>สถานะ</th><th>เหตุผล</th></tr></thead>
+    <thead><tr><th>#</th><th>Pair</th><th>ราคาติ๊กเกอร์</th><th>Verdict</th><th>ทิศ</th><th>%Bias</th><th>เหตุผล</th></tr></thead>
     <tbody>{board}</tbody></table></div>
   <p class="muted small">ราคาติ๊กเกอร์ = ปิดล่าสุดจาก Yahoo (คู่ <span class="mono">=X</span> · ถ้าดึงไม่ได้ใช้ cross จาก <span class="mono">daily_close.csv</span>) — สถานะเทียบกับราคาล่าสุดตอน build</p>
   <p class="muted small">{esc(d['guard'])}</p>
