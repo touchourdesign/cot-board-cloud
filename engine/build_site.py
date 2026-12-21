@@ -18,6 +18,7 @@ DIST = ROOT / "public"
 CHARTS = DIST / "charts"
 WB = ROOT / "data" / "COT_DATA.xlsx"
 CSV = ROOT / "data" / "daily_close.csv"
+PAXG_CSV = ROOT / "data" / "paxg_cvd.csv"
 TH_MON = ["", "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."]
 THAI = {"USD": "ดอลลาร์", "EUR": "ยูโร", "GBP": "ปอนด์", "CAD": "แคนาดา", "AUD": "ออสซี่",
         "NZD": "นิวซีแลนด์", "CHF": "ฟรังค์", "JPY": "เยน", "XAU": "ทองคำ", "NQ100": "แนสแดก", "Oil": "น้ำมัน"}
@@ -715,8 +716,106 @@ def load():
     d["corr_th"] = th
     d["flow"] = flow_stats(w, rows)
     d["flow_pairs"] = flow_pairs_stats(d["dnet"], hist, rows)
+    d["paxg_rows"] = load_paxg()
+    d["paxg"] = paxg_summary(d["paxg_rows"])
     w.close()
     return d
+
+
+def load_paxg():
+    if not PAXG_CSV.exists():
+        return []
+    out = []
+    with open(PAXG_CSV, encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            try:
+                out.append(dict(date=str(r["date"])[:10], buy=float(r["buy_quote"]),
+                                sell=float(r["sell_quote"]), delta=float(r["delta"])))
+            except (KeyError, ValueError, TypeError):
+                continue
+    out.sort(key=lambda x: x["date"])
+    return out
+
+
+def paxg_summary(rows):
+    if not rows:
+        return None
+    last = rows[-1]
+    vol = last["buy"] + last["sell"]
+    return dict(date=last["date"], buy=last["buy"], sell=last["sell"], delta=last["delta"],
+                vol=vol, delta_pct=(last["delta"] / vol * 100 if vol else None),
+                cvd7=sum(r["delta"] for r in rows[-7:]),
+                cvd30=sum(r["delta"] for r in rows[-30:]),
+                n=len(rows), days7=min(7, len(rows)), days30=min(30, len(rows)))
+
+
+def render_cvd_chart(rows, out_path, n=30):
+    if not rows:
+        return False
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+
+    BG, PANEL, GRID = "#0b1016", "#0e141c", "#1d2836"
+    TEXT, MUT, DIM = "#d7e1ef", "#8fa3bb", "#5d6f84"
+    GREEN, RED, GOLD = "#2ea36b", "#e5534b", "#d4a94e"
+    plt.rcParams["font.family"] = "sans-serif"
+    plt.rcParams["font.sans-serif"] = ["Leelawadee UI", "Noto Sans Thai", "Loma",
+                                       "Garuda", "Tahoma", "DejaVu Sans"]
+    plt.rcParams["axes.unicode_minus"] = False
+    win = rows[-n:]
+    x = list(range(len(win)))
+    dl = [r["delta"] / 1e6 for r in win]
+    cvd, acc = [], 0.0
+    for v in dl:
+        acc += v
+        cvd.append(acc)
+    d0 = win[-1]["date"]
+    y, m, dd = int(d0[:4]) + 543, int(d0[5:7]), int(d0[8:10])
+
+    fig, ax = plt.subplots(figsize=(12.8, 5.2), dpi=150)
+    fig.patch.set_facecolor(BG)
+    fig.subplots_adjust(left=0.065, right=0.925, top=0.80, bottom=0.17)
+    ax.set_facecolor(PANEL)
+    ax.bar(x, dl, width=0.72, color=[GREEN if v >= 0 else RED for v in dl], zorder=2)
+    ax.axhline(0, color=GRID, linewidth=1.0, zorder=3)
+    ax.set_ylabel("Delta รายวัน ($M)", color=MUT, fontsize=8.5, labelpad=6)
+    ax.grid(axis="y", color=GRID, linewidth=0.6, alpha=0.55)
+    ax.set_axisbelow(True)
+    ax2 = ax.twinx()
+    ax2.plot(x, cvd, color=GOLD, linewidth=2.0, marker="o", markersize=3.2, zorder=5)
+    ax2.set_ylabel("CVD สะสม ($M)", color=GOLD, fontsize=8.5, labelpad=6)
+    step = max(1, len(x) // 10)
+    ax.set_xticks(x[::step])
+    ax.set_xticklabels([f"{int(r['date'][8:10])}/{int(r['date'][5:7])}" for r in win[::step]])
+    ax.set_xlim(-0.8, len(x) - 0.2)
+    for a in (ax, ax2):
+        for sp in a.spines.values():
+            sp.set_color(GRID)
+        a.tick_params(colors=MUT, labelsize=8)
+    ax2.tick_params(colors=GOLD, labelsize=8)
+    ax.legend(handles=[Patch(color=GREEN, label="Delta บวก (ซื้อสุทธิ)"),
+                       Patch(color=RED, label="Delta ลบ (ขายสุทธิ)"),
+                       Line2D([0], [0], color=GOLD, lw=2, label="CVD สะสม")],
+              loc="upper left", fontsize=8, frameon=False, labelcolor=TEXT)
+    lo2, hi2 = min(cvd + [0.0]), max(cvd + [0.0])
+    r2 = (hi2 - lo2) or 1.0
+    ax2.set_ylim(lo2 - 0.10 * r2, hi2 + 0.24 * r2)
+    ax2.text(0.988, 0.978, f"CVD {len(win)} วันล่าสุด {cvd[-1]:+,.1f}M", transform=ax2.transAxes,
+             ha="right", va="top", fontsize=9, color=GOLD, weight="bold")
+    fig.text(0.012, 0.968, "True CVD — ทองคำ (PAXGUSDT · Binance spot)", fontsize=16,
+             color=TEXT, weight="bold", va="top")
+    fig.text(0.012, 0.915, f"แท่ง = Delta รายวัน (taker buy - taker sell, $M) · เส้น = CVD สะสม {len(win)} วัน · ปิด {dd}/{m}/{y} (เวลาไทย)",
+             fontsize=9.2, color=MUT, va="top")
+    fig.text(0.012, 0.022, "ที่มา: Binance data.binance.vision klines 1d (taker_buy_quote_volume) · PAXG = ทองคำ tokenized บน Binance spot (proxy) ไม่ใช่ COMEX GC futures · ไม่ใช่คำแนะนำการลงทุน",
+             fontsize=8.2, color=DIM)
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, facecolor=BG)
+    plt.close(fig)
+    return True
 
 
 def render_charts():
@@ -973,6 +1072,30 @@ def build(d):
         <td class="muted">{esc(f['why'])}</td></tr>"""
 
     flow_pairs = "".join(flow_pair_row(f) for f in d.get("flow_pairs") or [])
+    pg = d.get("paxg")
+    paxg_html = ""
+    if pg:
+        dv = pg["delta"]
+        d_chip = chip("ซื้อสุทธิ" if dv > 0 else ("ขายสุทธิ" if dv < 0 else "สมดุล"),
+                      "up" if dv > 0 else ("down" if dv < 0 else "neutral"))
+        sgn_cls = lambda v: "up" if v > 0 else ("down" if v < 0 else "muted")
+        usd_s = lambda v: f"{'+' if v > 0 else ('-' if v < 0 else '')}${abs(v):,.0f}"
+        d_iso = th_iso(pg["date"])
+        cvd_img = ""
+        if (CHARTS / "PAXG_CVD.png").exists():
+            cvd_img = (
+                f'<figure class="chart cvdchart"><a href="charts/PAXG_CVD.png" target="_blank" rel="noopener">'
+                f'<img src="charts/PAXG_CVD.png" alt="True CVD ทองคำ PAXGUSDT 30 วัน" loading="lazy"></a>'
+                f'<figcaption>True CVD ทองคำ — PAXGUSDT (Binance spot) · แท่ง Delta รายวัน + เส้น CVD สะสม {pg["days30"]} วัน '
+                f'· ปิด {esc(d_iso)} (เวลาไทย)</figcaption></figure>')
+        paxg_html = f"""<h3>True CVD — ทองคำ (PAXGUSDT · Binance spot · proxy)</h3>
+  <div class="cvdgrid">
+    <div class="cvdbox"><div class="k">Delta ปิด {esc(d_iso)}</div><div class="v {sgn_cls(dv)}">{usd_s(dv)} <span class="small">({pct(pg["delta_pct"], 2)})</span></div><div class="small">{d_chip}</div></div>
+    <div class="cvdbox"><div class="k">Buy / Sell วันนั้น</div><div class="v small mono">Buy ${pg["buy"]/1e6:,.2f}M · Sell ${pg["sell"]/1e6:,.2f}M</div><div class="small muted">Volume ${pg["vol"]/1e6:,.2f}M · ซีรีส์ {pg["n"]} วัน</div></div>
+    <div class="cvdbox"><div class="k">CVD สะสม {pg["days7"]} วัน</div><div class="v {sgn_cls(pg["cvd7"])}">{usd_s(pg["cvd7"])}</div><div class="small muted">ผลรวม Delta {pg["days7"]} วันล่าสุด</div></div>
+    <div class="cvdbox"><div class="k">CVD สะสม {pg["days30"]} วัน</div><div class="v {sgn_cls(pg["cvd30"])}">{usd_s(pg["cvd30"])}</div><div class="small muted">ผลรวม Delta {pg["days30"]} วันล่าสุด</div></div>
+  </div>
+  {cvd_img}"""
 
     qa_ok = "PASS" in str(d["qa"])
     qa_chip = chip(d["qa"], "up" if qa_ok else "warn")
@@ -1090,12 +1213,14 @@ def build(d):
   <div class="scroll"><table class="tbl flow">
     <thead><tr><th>คู่</th><th>Flow สัปดาห์</th><th>ΔFlow 1W (สัญญา)</th><th>ราคา 1W</th><th>Volume / เฉลี่ย 20D</th><th>อ่านว่า</th></tr></thead>
     <tbody>{flow_pairs}</tbody></table></div>
+  {paxg_html}
   <div class="panel" style="margin-top:10px">
     <p class="small" style="margin:0 0 6px"><b>วิธีอ่าน Volume</b> — ratio = volume วันล่าสุด ÷ เฉลี่ย 20 วัน:
     <b>≥ 1.2x = หนุน</b> (นับว่ายืนยันแรง) · 0.8–1.2x = ปกติ · <b>&lt; 0.8x = เบา</b> (การขึ้น/ลงยังไม่น่าเชื่อถือ)<br>
     บรรทัดล่าง = volume ล่าสุดเทียบวันก่อนหน้า (<span class="up">▲ เพิ่ม</span> / <span class="down">▼ ลด</span>) — ดูว่า volume กำลังโตขึ้นหรือหดลง</p>
     <p class="small muted" style="margin:0 0 6px"><b>ธงเงินflow</b> — ราคา↑+OI↑ = เงินใหม่เข้า · ราคา↑+OI↓ = short covering · ราคา↓+OI↑ = เงินใหม่ short · ราคา↓+OI↓ = long liquidation · ถ้า |ΔOI| &lt; 0.5% หรือ |ราคา 1W| &lt; 0.4% = <b>ไม่ชัด/ทรงตัว</b> (ถือเป็น noise ไม่ตีความ)</p>
     <p class="small muted" style="margin:0 0 6px"><b>คู่เงินหลัก USD</b> — Flow 1W = ΔNet long กองทุนของ base ลบ quote (CFTC รายสัปดาห์ เช่น EURUSD = ΔNet EUR – ΔNet USD) · flow บวก = กองทุนเพิ่ม long base (หนุนคู่ขึ้น) · ลบ = ลด long base/หนุน quote (กดคู่ลง) · บรรทัดล่างโชว์ ΔNet แต่ละขา · "(..% OI 2 ขา)" = flow คิดเป็น % ของ OI สองสกุลรวม · เกณฑ์ไม่ชัด: |Flow| &lt; 0.5% ของ OI สองขารวม (ไม่ใช้เกณฑ์ราคา) · ราคา 1W = ปิดล่าสุดเทียบ 5 วันทำการก่อน (daily_close.csv) · Volume ของคู่ = ETF proxy รายสกุล (CurrencyShares, Yahoo): FXE EUR · FXB GBP · FXA AUD · FXY JPY · FXF CHF · FXC CAD · คู่ USDxxx ใช้ ETF ของสกุล quote (กิจกรรมของสกุลนั้น) · NZDUSD ไม่มี ETF สกุล NZD จึงโชว์ — · ratio และเกณฑ์ หนุน/ปกติ/เบา คิดแบบเดียวกับตารางบน · ETF สกุลเงินมีสภาพคล่องต่ำ (โดยเฉพาะ FXB/FXC/FXY) ratio จึงแกว่งแรงกว่า ETF ดัชนี — ใช้เป็นข้อมูลเสริม ไม่ใช่ volume จริงของฟิวเจอร์ส</p>
+    <p class="small muted" style="margin:0 0 6px"><b>True CVD ทองคำ (PAXGUSDT · Binance spot)</b> — Delta = taker buy – taker sell ต่อวัน (taker_buy_quote_volume จาก Binance kline 1d, archive data.binance.vision ฟรี ไม่ต้องใช้ API key) · CVD = ผลรวม Delta สะสม · PAXG คือทองคำ tokenized ที่ซื้อขายบน Binance spot คนละสนามกับ COMEX GC futures — ใช้เป็น proxy กระแสเงินทองคำรายวันเท่านั้น · อัปเดตอัตโนมัติทุก build ถึงเมื่อวาน (UTC)</p>
     <p class="small muted" style="margin:0">OI/Net NC = รายสัปดาห์ (CFTC วันอังคาร ออกศุกร์) · ราคา 1W ของทองคำแสดงเป็นสปอต = GC=F – basis {basis_txt} · Volume รายวัน = ETF proxy (Yahoo): GLD ทอง · QQQ NQ · USO น้ำมัน · FXE EUR · FXB GBP · FXA AUD · FXY JPY · FXF CHF · FXC CAD (volume ฟิวเจอร์บน Yahoo มาช้าและคัดลอกค่าเก่า) · ไม่ใช่ realtime — บอกสถานะ "หลังตลาดปิด" เท่านั้น</p>
   </div>
 </section>
@@ -1139,6 +1264,13 @@ h3{font-size:calc(13px*var(--site-type,1));margin:14px 0 6px;color:var(--site-mu
 @keyframes spin{to{transform:rotate(360deg)}}
 .upd-msg{font-size:calc(11.5px*var(--site-type,1));color:var(--site-muted);text-align:right;max-width:230px}
 .upd-msg.ok{color:var(--up)} .upd-msg.warn{color:#e08a3c}
+.cvdgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:10px 0 12px}
+@media(max-width:820px){.cvdgrid{grid-template-columns:repeat(2,1fr)}}
+.cvdbox{background:var(--site-surface);border:1px solid var(--site-border);border-radius:var(--site-radius);padding:10px 12px}
+.cvdbox .k{font-size:11.5px;color:var(--site-muted);margin-bottom:4px}
+.cvdbox .v{font-size:19px;font-weight:700;font-variant-numeric:tabular-nums;line-height:1.25}
+.cvdbox .v.small{font-size:13.5px;font-weight:600}
+.cvdchart{max-width:820px}
 .nav{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 calc(12px*var(--site-space,1));font-size:calc(12.5px*var(--site-type,1))}
 .nav a{background:var(--site-surface);border:1px solid var(--site-border);border-radius:999px;padding:4px 11px;color:var(--site-fg);transition:border-color calc(180ms*var(--site-motion,1))}
 .nav a:hover{border-color:var(--site-accent)}
@@ -1238,6 +1370,10 @@ if __name__ == "__main__":
     apply_basis_to_flow(data)
     fill_board_prices(data)
     data["charts"] = render_charts()
+    try:
+        render_cvd_chart(data.get("paxg_rows") or [], CHARTS / "PAXG_CVD.png")
+    except Exception as e:
+        print("cvd chart fail", e)
     (DIST / "styles.css").write_text(CSS, encoding="utf-8")
     (DIST / "index.html").write_text(build(data), encoding="utf-8")
     print("built:", DIST / "index.html")

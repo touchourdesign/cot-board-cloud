@@ -36,6 +36,9 @@ jobs:
       - name: Append new daily close row(s)
         run: python engine/daily.py
 
+      - name: Update PAXG CVD (Binance)
+        run: python engine/paxg_cvd.py
+
       - name: Build site
         run: python engine/build_site.py
 
@@ -43,7 +46,7 @@ jobs:
         run: |
           git config user.name "cot-bot"
           git config user.email "cot-bot@users.noreply.github.com"
-          git add data/daily_close.csv
+          git add data/daily_close.csv data/paxg_cvd.csv
           git diff --cached --quiet || git commit -m "data: daily close $(date -u +%F)"
           git pull --rebase origin main
           git push
