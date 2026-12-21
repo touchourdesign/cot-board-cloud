@@ -58,7 +58,7 @@ UPDATE_JS = """(function () {
         location.href = location.pathname + "?u=" + Date.now();
         return;
       }
-      if (Date.now() - start > 330000) {
+      if (Date.now() - start > 540000) {
         btn.disabled = false;
         btn.classList.remove("busy");
         say("ยังไม่เสร็จ - รออีกสักครู่แล้วกดใหม่", "warn");
