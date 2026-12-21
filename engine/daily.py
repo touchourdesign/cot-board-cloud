@@ -15,8 +15,9 @@ COLS = ["EURUSD", "GBPUSD", "USDCAD", "AUDUSD", "NZDUSD", "USDCHF", "USDJPY", "U
 YAHOO = "https://query1.finance.yahoo.com/v8/finance/chart/{sym}?interval=1d&range=1mo"
 FX_URL = "https://api.frankfurter.app/{date}?from=USD"
 YMAP = {"USD": "DX-Y.NYB", "XAU": "GC=F", "NQ100": "^NDX", "Oil": "CL=F"}
-VOLCOLS = ["VOL_XAU", "VOL_NQ", "VOL_OIL", "VOL_EUR"]
-VYMAP = {"VOL_XAU": "GLD", "VOL_NQ": "QQQ", "VOL_OIL": "USO", "VOL_EUR": "FXE"}
+VOLCOLS = ["VOL_XAU", "VOL_NQ", "VOL_OIL", "VOL_EUR", "VOL_GBP", "VOL_AUD", "VOL_JPY", "VOL_CHF", "VOL_CAD"]
+VYMAP = {"VOL_XAU": "GLD", "VOL_NQ": "QQQ", "VOL_OIL": "USO", "VOL_EUR": "FXE",
+         "VOL_GBP": "FXB", "VOL_AUD": "FXA", "VOL_JPY": "FXY", "VOL_CHF": "FXF", "VOL_CAD": "FXC"}
 
 
 def jget(url, tries=3):

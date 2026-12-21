@@ -335,6 +335,29 @@ def rets(vals, n):
 FLOW_CFG = [("XAU", "J", "VOL_XAU"), ("NQ100", "J", "VOL_NQ"),
             ("EUR", "K", "VOL_EUR"), ("Oil", "J", "VOL_OIL")]
 TH_OI, TH_PX = 0.5, 0.4
+PAIR_VOL = {"EURUSD": "VOL_EUR", "GBPUSD": "VOL_GBP", "AUDUSD": "VOL_AUD",
+            "USDJPY": "VOL_JPY", "USDCHF": "VOL_CHF", "USDCAD": "VOL_CAD"}
+
+
+def vol_ratio(vols):
+    ratio = None
+    if len(vols) >= 6:
+        base = vols[-21:-1]
+        ratio = vols[-1] / (sum(base) / len(base)) if sum(base) else None
+        if ratio is not None:
+            ratio = round(ratio, 2)
+    v_last = vols[-1] if vols else None
+    v_prev = vols[-2] if len(vols) >= 2 else None
+    v_chg = ((v_last / v_prev - 1) * 100) if (v_last and v_prev) else None
+    if ratio is None:
+        vlbl, vcls = "—", "neutral"
+    elif ratio >= 1.2:
+        vlbl, vcls = "หนุน", "up"
+    elif ratio <= 0.8:
+        vlbl, vcls = "เบา", "warn"
+    else:
+        vlbl, vcls = "ปกติ", "neutral"
+    return ratio, vlbl, vcls, v_last, v_prev, v_chg
 
 
 def flow_stats(w, rows):
@@ -347,21 +370,7 @@ def flow_stats(w, rows):
         nc2 = (ws["D2"].value or 0) - (ws["E2"].value or 0)
         nc3 = (ws["D3"].value or 0) - (ws["E3"].value or 0)
         vols = [r.get(vcol) for r in rows if r.get(vcol)]
-        ratio = None
-        if len(vols) >= 6:
-            base = vols[-21:-1]
-            ratio = vols[-1] / (sum(base) / len(base)) if sum(base) else None
-        v_last = vols[-1] if vols else None
-        v_prev = vols[-2] if len(vols) >= 2 else None
-        v_chg = ((v_last / v_prev - 1) * 100) if (v_last and v_prev) else None
-        if ratio is None:
-            vlbl, vcls = "—", "neutral"
-        elif ratio >= 1.2:
-            vlbl, vcls = "หนุน", "up"
-        elif ratio <= 0.8:
-            vlbl, vcls = "เบา", "warn"
-        else:
-            vlbl, vcls = "ปกติ", "neutral"
+        ratio, vlbl, vcls, v_last, v_prev, v_chg = vol_ratio(vols)
         d_oi_pct = ((oi2 / oi3 - 1) * 100) if (oi2 and oi3) else None
         chg = ((p2 / p3 - 1) * 100) if (p2 and p3) else None
         up = chg is not None and chg > 0
@@ -422,8 +431,13 @@ def flow_pairs_stats(dnet, hist, rows):
         else:
             flag, cls = f"เงินออก {base}", "down"
             why = f"ราคาลง + long {base} เทียบ {quote} ลด — เงินออก/กดลง"
+        vcol = PAIR_VOL.get(pair)
+        vols = [r.get(vcol) for r in rows if r.get(vcol)] if vcol else []
+        ratio, vlbl, vcls, v_last, v_prev, v_chg = vol_ratio(vols)
         out.append(dict(pair=pair, base=base, quote=quote, flow=flow, flow_pct=flow_pct,
-                        fb=fb, fq=fq, px=p2, prev1w=p5, chg=chg, flag=flag, cls=cls, why=why))
+                        fb=fb, fq=fq, px=p2, prev1w=p5, chg=chg, flag=flag, cls=cls, why=why,
+                        has_vol=bool(vcol), ratio=ratio, vlbl=vlbl, vcls=vcls,
+                        v_last=v_last, v_prev=v_prev, v_chg=v_chg))
     return out
 
 
@@ -946,9 +960,16 @@ def build(d):
             legs = (f'<div class="small muted">{esc(f["base"])} {num(f["fb"], 0, True)} · '
                     f'{esc(f["quote"])} {num(f["fq"], 0, True)}</div>')
         fcls = "pos" if (f.get("flow") or 0) > 0 else ("neg" if (f.get("flow") or 0) < 0 else "muted")
+        vh = '<span class="muted">—</span>'
+        if f.get("ratio") is not None:
+            vh = (f'<span class="mono">{f["ratio"]:.2f}x</span> {chip(f["vlbl"], f["vcls"])}'
+                  f'<div class="small muted">{vol_prev_html(f)}</div>')
+        elif not f.get("has_vol"):
+            vh = '<span class="muted">—</span><div class="small muted">ไม่มี ETF proxy</div>'
         return f"""<tr><td><b>{esc(f['pair'])}</b></td><td>{chip(f['flag'], f['cls'])}</td>
         <td class="mono {fcls}">{num(f['flow'], 0, True)} <span class="muted small">({pct(f['flow_pct'], 2)} OI 2 ขา)</span>{legs}</td>
         <td>{pxh}</td>
+        <td class="mono">{vh}</td>
         <td class="muted">{esc(f['why'])}</td></tr>"""
 
     flow_pairs = "".join(flow_pair_row(f) for f in d.get("flow_pairs") or [])
@@ -1067,15 +1088,15 @@ def build(d):
     <tbody>{flow}</tbody></table></div>
   <h3>คู่เงินหลัก USD — เงินเข้า/ออก 7 คู่</h3>
   <div class="scroll"><table class="tbl flow">
-    <thead><tr><th>คู่</th><th>Flow สัปดาห์</th><th>ΔFlow 1W (สัญญา)</th><th>ราคา 1W</th><th>อ่านว่า</th></tr></thead>
+    <thead><tr><th>คู่</th><th>Flow สัปดาห์</th><th>ΔFlow 1W (สัญญา)</th><th>ราคา 1W</th><th>Volume / เฉลี่ย 20D</th><th>อ่านว่า</th></tr></thead>
     <tbody>{flow_pairs}</tbody></table></div>
   <div class="panel" style="margin-top:10px">
     <p class="small" style="margin:0 0 6px"><b>วิธีอ่าน Volume</b> — ratio = volume วันล่าสุด ÷ เฉลี่ย 20 วัน:
     <b>≥ 1.2x = หนุน</b> (นับว่ายืนยันแรง) · 0.8–1.2x = ปกติ · <b>&lt; 0.8x = เบา</b> (การขึ้น/ลงยังไม่น่าเชื่อถือ)<br>
     บรรทัดล่าง = volume ล่าสุดเทียบวันก่อนหน้า (<span class="up">▲ เพิ่ม</span> / <span class="down">▼ ลด</span>) — ดูว่า volume กำลังโตขึ้นหรือหดลง</p>
     <p class="small muted" style="margin:0 0 6px"><b>ธงเงินflow</b> — ราคา↑+OI↑ = เงินใหม่เข้า · ราคา↑+OI↓ = short covering · ราคา↓+OI↑ = เงินใหม่ short · ราคา↓+OI↓ = long liquidation · ถ้า |ΔOI| &lt; 0.5% หรือ |ราคา 1W| &lt; 0.4% = <b>ไม่ชัด/ทรงตัว</b> (ถือเป็น noise ไม่ตีความ)</p>
-    <p class="small muted" style="margin:0 0 6px"><b>คู่เงินหลัก USD</b> — Flow 1W = ΔNet long กองทุนของ base ลบ quote (CFTC รายสัปดาห์ เช่น EURUSD = ΔNet EUR – ΔNet USD) · flow บวก = กองทุนเพิ่ม long base (หนุนคู่ขึ้น) · ลบ = ลด long base/หนุน quote (กดคู่ลง) · บรรทัดล่างโชว์ ΔNet แต่ละขา · "(..% OI 2 ขา)" = flow คิดเป็น % ของ OI สองสกุลรวม · เกณฑ์ไม่ชัด: |Flow| &lt; 0.5% ของ OI สองขารวม (ไม่ใช้เกณฑ์ราคา) · ราคา 1W = ปิดล่าสุดเทียบ 5 วันทำการก่อน (daily_close.csv) · ไม่มี volume proxy รายคู่</p>
-    <p class="small muted" style="margin:0">OI/Net NC = รายสัปดาห์ (CFTC วันอังคาร ออกศุกร์) · ราคา 1W ของทองคำแสดงเป็นสปอต = GC=F – basis {basis_txt} · Volume รายวัน = ETF proxy (Yahoo): GLD ทอง · QQQ NQ · USO น้ำมัน · FXE EUR (volume ฟิวเจอร์บน Yahoo มาช้าและคัดลอกค่าเก่า) · ไม่ใช่ realtime — บอกสถานะ "หลังตลาดปิด" เท่านั้น</p>
+    <p class="small muted" style="margin:0 0 6px"><b>คู่เงินหลัก USD</b> — Flow 1W = ΔNet long กองทุนของ base ลบ quote (CFTC รายสัปดาห์ เช่น EURUSD = ΔNet EUR – ΔNet USD) · flow บวก = กองทุนเพิ่ม long base (หนุนคู่ขึ้น) · ลบ = ลด long base/หนุน quote (กดคู่ลง) · บรรทัดล่างโชว์ ΔNet แต่ละขา · "(..% OI 2 ขา)" = flow คิดเป็น % ของ OI สองสกุลรวม · เกณฑ์ไม่ชัด: |Flow| &lt; 0.5% ของ OI สองขารวม (ไม่ใช้เกณฑ์ราคา) · ราคา 1W = ปิดล่าสุดเทียบ 5 วันทำการก่อน (daily_close.csv) · Volume ของคู่ = ETF proxy รายสกุล (CurrencyShares, Yahoo): FXE EUR · FXB GBP · FXA AUD · FXY JPY · FXF CHF · FXC CAD · คู่ USDxxx ใช้ ETF ของสกุล quote (กิจกรรมของสกุลนั้น) · NZDUSD ไม่มี ETF สกุล NZD จึงโชว์ — · ratio และเกณฑ์ หนุน/ปกติ/เบา คิดแบบเดียวกับตารางบน · ETF สกุลเงินมีสภาพคล่องต่ำ (โดยเฉพาะ FXB/FXC/FXY) ratio จึงแกว่งแรงกว่า ETF ดัชนี — ใช้เป็นข้อมูลเสริม ไม่ใช่ volume จริงของฟิวเจอร์ส</p>
+    <p class="small muted" style="margin:0">OI/Net NC = รายสัปดาห์ (CFTC วันอังคาร ออกศุกร์) · ราคา 1W ของทองคำแสดงเป็นสปอต = GC=F – basis {basis_txt} · Volume รายวัน = ETF proxy (Yahoo): GLD ทอง · QQQ NQ · USO น้ำมัน · FXE EUR · FXB GBP · FXA AUD · FXY JPY · FXF CHF · FXC CAD (volume ฟิวเจอร์บน Yahoo มาช้าและคัดลอกค่าเก่า) · ไม่ใช่ realtime — บอกสถานะ "หลังตลาดปิด" เท่านั้น</p>
   </div>
 </section>
 
