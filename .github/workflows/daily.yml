@@ -36,7 +36,7 @@ jobs:
       - name: Append new daily close row(s)
         run: python engine/daily.py
 
-      - name: Update True CVD (Binance: PAXG + EUR)
+      - name: Update True CVD (Binance - PAXG + EUR)
         run: python engine/cvd.py
 
       - name: Build site
