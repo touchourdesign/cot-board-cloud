@@ -19,6 +19,7 @@ CHARTS = DIST / "charts"
 WB = ROOT / "data" / "COT_DATA.xlsx"
 CSV = ROOT / "data" / "daily_close.csv"
 PAXG_CSV = ROOT / "data" / "paxg_cvd.csv"
+EUR_CSV = ROOT / "data" / "eur_cvd.csv"
 TH_MON = ["", "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."]
 THAI = {"USD": "ดอลลาร์", "EUR": "ยูโร", "GBP": "ปอนด์", "CAD": "แคนาดา", "AUD": "ออสซี่",
         "NZD": "นิวซีแลนด์", "CHF": "ฟรังค์", "JPY": "เยน", "XAU": "ทองคำ", "NQ100": "แนสแดก", "Oil": "น้ำมัน"}
@@ -716,17 +717,19 @@ def load():
     d["corr_th"] = th
     d["flow"] = flow_stats(w, rows)
     d["flow_pairs"] = flow_pairs_stats(d["dnet"], hist, rows)
-    d["paxg_rows"] = load_paxg()
-    d["paxg"] = paxg_summary(d["paxg_rows"])
+    d["paxg_rows"] = load_cvd(PAXG_CSV)
+    d["paxg"] = cvd_summary(d["paxg_rows"])
+    d["eur_rows"] = load_cvd(EUR_CSV)
+    d["eur"] = cvd_summary(d["eur_rows"])
     w.close()
     return d
 
 
-def load_paxg():
-    if not PAXG_CSV.exists():
+def load_cvd(path):
+    if not path.exists():
         return []
     out = []
-    with open(PAXG_CSV, encoding="utf-8") as f:
+    with open(path, encoding="utf-8") as f:
         for r in csv.DictReader(f):
             try:
                 out.append(dict(date=str(r["date"])[:10], buy=float(r["buy_quote"]),
@@ -737,7 +740,7 @@ def load_paxg():
     return out
 
 
-def paxg_summary(rows):
+def cvd_summary(rows):
     if not rows:
         return None
     last = rows[-1]
@@ -749,7 +752,8 @@ def paxg_summary(rows):
                 n=len(rows), days7=min(7, len(rows)), days30=min(30, len(rows)))
 
 
-def render_cvd_chart(rows, out_path, n=30):
+def render_cvd_chart(rows, out_path, n=30, title="True CVD — ทองคำ (PAXGUSDT · Binance spot)",
+                     foot="ที่มา: Binance data.binance.vision klines 1d (taker_buy_quote_volume) · PAXG = ทองคำ tokenized บน Binance spot (proxy) ไม่ใช่ COMEX GC futures · ไม่ใช่คำแนะนำการลงทุน"):
     if not rows:
         return False
     import matplotlib
@@ -805,12 +809,10 @@ def render_cvd_chart(rows, out_path, n=30):
     ax2.set_ylim(lo2 - 0.10 * r2, hi2 + 0.24 * r2)
     ax2.text(0.988, 0.978, f"CVD {len(win)} วันล่าสุด {cvd[-1]:+,.1f}M", transform=ax2.transAxes,
              ha="right", va="top", fontsize=9, color=GOLD, weight="bold")
-    fig.text(0.012, 0.968, "True CVD — ทองคำ (PAXGUSDT · Binance spot)", fontsize=16,
-             color=TEXT, weight="bold", va="top")
+    fig.text(0.012, 0.968, title, fontsize=16, color=TEXT, weight="bold", va="top")
     fig.text(0.012, 0.915, f"แท่ง = Delta รายวัน (taker buy - taker sell, $M) · เส้น = CVD สะสม {len(win)} วัน · ปิด {dd}/{m}/{y} (เวลาไทย)",
              fontsize=9.2, color=MUT, va="top")
-    fig.text(0.012, 0.022, "ที่มา: Binance data.binance.vision klines 1d (taker_buy_quote_volume) · PAXG = ทองคำ tokenized บน Binance spot (proxy) ไม่ใช่ COMEX GC futures · ไม่ใช่คำแนะนำการลงทุน",
-             fontsize=8.2, color=DIM)
+    fig.text(0.012, 0.022, foot, fontsize=8.2, color=DIM)
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, facecolor=BG)
@@ -1072,30 +1074,39 @@ def build(d):
         <td class="muted">{esc(f['why'])}</td></tr>"""
 
     flow_pairs = "".join(flow_pair_row(f) for f in d.get("flow_pairs") or [])
-    pg = d.get("paxg")
-    paxg_html = ""
-    if pg:
-        dv = pg["delta"]
+    sgn_cls = lambda v: "up" if v > 0 else ("down" if v < 0 else "muted")
+    usd_s = lambda v: f"{'+' if v > 0 else ('-' if v < 0 else '')}${abs(v):,.0f}"
+
+    def cvd_block(sm, heading, img, cap, alt):
+        if not sm:
+            return ""
+        dv = sm["delta"]
         d_chip = chip("ซื้อสุทธิ" if dv > 0 else ("ขายสุทธิ" if dv < 0 else "สมดุล"),
                       "up" if dv > 0 else ("down" if dv < 0 else "neutral"))
-        sgn_cls = lambda v: "up" if v > 0 else ("down" if v < 0 else "muted")
-        usd_s = lambda v: f"{'+' if v > 0 else ('-' if v < 0 else '')}${abs(v):,.0f}"
-        d_iso = th_iso(pg["date"])
-        cvd_img = ""
-        if (CHARTS / "PAXG_CVD.png").exists():
-            cvd_img = (
-                f'<figure class="chart cvdchart"><a href="charts/PAXG_CVD.png" target="_blank" rel="noopener">'
-                f'<img src="charts/PAXG_CVD.png" alt="True CVD ทองคำ PAXGUSDT 30 วัน" loading="lazy"></a>'
-                f'<figcaption>True CVD ทองคำ — PAXGUSDT (Binance spot) · แท่ง Delta รายวัน + เส้น CVD สะสม {pg["days30"]} วัน '
+        d_iso = th_iso(sm["date"])
+        fig_h = ""
+        if (CHARTS / img).exists():
+            fig_h = (
+                f'<figure class="chart cvdchart"><a href="charts/{img}" target="_blank" rel="noopener">'
+                f'<img src="charts/{img}" alt="{esc(alt)}" loading="lazy"></a>'
+                f'<figcaption>{esc(cap)} · แท่ง Delta รายวัน + เส้น CVD สะสม {sm["days30"]} วัน '
                 f'· ปิด {esc(d_iso)} (เวลาไทย)</figcaption></figure>')
-        paxg_html = f"""<h3>True CVD — ทองคำ (PAXGUSDT · Binance spot · proxy)</h3>
+        return f"""<h3>{esc(heading)}</h3>
   <div class="cvdgrid">
-    <div class="cvdbox"><div class="k">Delta ปิด {esc(d_iso)}</div><div class="v {sgn_cls(dv)}">{usd_s(dv)} <span class="small">({pct(pg["delta_pct"], 2)})</span></div><div class="small">{d_chip}</div></div>
-    <div class="cvdbox"><div class="k">Buy / Sell วันนั้น</div><div class="v small mono">Buy ${pg["buy"]/1e6:,.2f}M · Sell ${pg["sell"]/1e6:,.2f}M</div><div class="small muted">Volume ${pg["vol"]/1e6:,.2f}M · ซีรีส์ {pg["n"]} วัน</div></div>
-    <div class="cvdbox"><div class="k">CVD สะสม {pg["days7"]} วัน</div><div class="v {sgn_cls(pg["cvd7"])}">{usd_s(pg["cvd7"])}</div><div class="small muted">ผลรวม Delta {pg["days7"]} วันล่าสุด</div></div>
-    <div class="cvdbox"><div class="k">CVD สะสม {pg["days30"]} วัน</div><div class="v {sgn_cls(pg["cvd30"])}">{usd_s(pg["cvd30"])}</div><div class="small muted">ผลรวม Delta {pg["days30"]} วันล่าสุด</div></div>
+    <div class="cvdbox"><div class="k">Delta ปิด {esc(d_iso)}</div><div class="v {sgn_cls(dv)}">{usd_s(dv)} <span class="small">({pct(sm["delta_pct"], 2)})</span></div><div class="small">{d_chip}</div></div>
+    <div class="cvdbox"><div class="k">Buy / Sell วันนั้น</div><div class="v small mono">Buy ${sm["buy"]/1e6:,.2f}M · Sell ${sm["sell"]/1e6:,.2f}M</div><div class="small muted">Volume ${sm["vol"]/1e6:,.2f}M · ซีรีส์ {sm["n"]} วัน</div></div>
+    <div class="cvdbox"><div class="k">CVD สะสม {sm["days7"]} วัน</div><div class="v {sgn_cls(sm["cvd7"])}">{usd_s(sm["cvd7"])}</div><div class="small muted">ผลรวม Delta {sm["days7"]} วันล่าสุด</div></div>
+    <div class="cvdbox"><div class="k">CVD สะสม {sm["days30"]} วัน</div><div class="v {sgn_cls(sm["cvd30"])}">{usd_s(sm["cvd30"])}</div><div class="small muted">ผลรวม Delta {sm["days30"]} วันล่าสุด</div></div>
   </div>
-  {cvd_img}"""
+  {fig_h}"""
+
+    paxg_html = (
+        cvd_block(d.get("paxg"), "True CVD — ทองคำ (PAXGUSDT · Binance spot · proxy)",
+                  "PAXG_CVD.png", "True CVD ทองคำ — PAXGUSDT (Binance spot)",
+                  "True CVD ทองคำ PAXGUSDT 30 วัน")
+        + "\n  " + cvd_block(d.get("eur"), "True CVD — EUR (EURUSDT + EURUSDC · Binance spot · proxy)",
+                            "EUR_CVD.png", "True CVD EUR — EURUSDT + EURUSDC (Binance spot)",
+                            "True CVD EUR EURUSDT EURUSDC 30 วัน"))
 
     qa_ok = "PASS" in str(d["qa"])
     qa_chip = chip(d["qa"], "up" if qa_ok else "warn")
@@ -1221,6 +1232,7 @@ def build(d):
     <p class="small muted" style="margin:0 0 6px"><b>ธงเงินflow</b> — ราคา↑+OI↑ = เงินใหม่เข้า · ราคา↑+OI↓ = short covering · ราคา↓+OI↑ = เงินใหม่ short · ราคา↓+OI↓ = long liquidation · ถ้า |ΔOI| &lt; 0.5% หรือ |ราคา 1W| &lt; 0.4% = <b>ไม่ชัด/ทรงตัว</b> (ถือเป็น noise ไม่ตีความ)</p>
     <p class="small muted" style="margin:0 0 6px"><b>คู่เงินหลัก USD</b> — Flow 1W = ΔNet long กองทุนของ base ลบ quote (CFTC รายสัปดาห์ เช่น EURUSD = ΔNet EUR – ΔNet USD) · flow บวก = กองทุนเพิ่ม long base (หนุนคู่ขึ้น) · ลบ = ลด long base/หนุน quote (กดคู่ลง) · บรรทัดล่างโชว์ ΔNet แต่ละขา · "(..% OI 2 ขา)" = flow คิดเป็น % ของ OI สองสกุลรวม · เกณฑ์ไม่ชัด: |Flow| &lt; 0.5% ของ OI สองขารวม (ไม่ใช้เกณฑ์ราคา) · ราคา 1W = ปิดล่าสุดเทียบ 5 วันทำการก่อน (daily_close.csv) · Volume ของคู่ = ETF proxy รายสกุล (CurrencyShares, Yahoo): FXE EUR · FXB GBP · FXA AUD · FXY JPY · FXF CHF · FXC CAD · คู่ USDxxx ใช้ ETF ของสกุล quote (กิจกรรมของสกุลนั้น) · NZDUSD ไม่มี ETF สกุล NZD จึงโชว์ — · ratio และเกณฑ์ หนุน/ปกติ/เบา คิดแบบเดียวกับตารางบน · ETF สกุลเงินมีสภาพคล่องต่ำ (โดยเฉพาะ FXB/FXC/FXY) ratio จึงแกว่งแรงกว่า ETF ดัชนี — ใช้เป็นข้อมูลเสริม ไม่ใช่ volume จริงของฟิวเจอร์ส</p>
     <p class="small muted" style="margin:0 0 6px"><b>True CVD ทองคำ (PAXGUSDT · Binance spot)</b> — Delta = taker buy – taker sell ต่อวัน (taker_buy_quote_volume จาก Binance kline 1d, archive data.binance.vision ฟรี ไม่ต้องใช้ API key) · CVD = ผลรวม Delta สะสม · PAXG คือทองคำ tokenized ที่ซื้อขายบน Binance spot คนละสนามกับ COMEX GC futures — ใช้เป็น proxy กระแสเงินทองคำรายวันเท่านั้น · อัปเดตอัตโนมัติทุก build ถึงเมื่อวาน (UTC)</p>
+    <p class="small muted" style="margin:0 0 6px"><b>True CVD EUR (EURUSDT + EURUSDC)</b> — รวม 2 ตลาด EUR บน Binance spot เป็นขาเดียว (buy/sell quote รวมกัน, USDT/USDC ถือเป็น $1) · proxy กระแสเงิน EUR รายวัน ไม่ใช่ EURUSD interbank · คู่ GU · AU · NJ · UJ · UC · UF ไม่มีตลาดบน Binance จึงไม่มี True CVD — ใช้คอลัมน์ Volume ETF proxy ในตารางด้านบนแทน</p>
     <p class="small muted" style="margin:0">OI/Net NC = รายสัปดาห์ (CFTC วันอังคาร ออกศุกร์) · ราคา 1W ของทองคำแสดงเป็นสปอต = GC=F – basis {basis_txt} · Volume รายวัน = ETF proxy (Yahoo): GLD ทอง · QQQ NQ · USO น้ำมัน · FXE EUR · FXB GBP · FXA AUD · FXY JPY · FXF CHF · FXC CAD (volume ฟิวเจอร์บน Yahoo มาช้าและคัดลอกค่าเก่า) · ไม่ใช่ realtime — บอกสถานะ "หลังตลาดปิด" เท่านั้น</p>
   </div>
 </section>
@@ -1372,6 +1384,9 @@ if __name__ == "__main__":
     data["charts"] = render_charts()
     try:
         render_cvd_chart(data.get("paxg_rows") or [], CHARTS / "PAXG_CVD.png")
+        render_cvd_chart(data.get("eur_rows") or [], CHARTS / "EUR_CVD.png",
+                         title="True CVD — EUR (EURUSDT + EURUSDC · Binance spot)",
+                         foot="ที่มา: Binance data.binance.vision klines 1d (taker_buy_quote_volume) · EURUSDT + EURUSDC รวมกัน = proxy กระแสเงิน EUR บน Binance spot ไม่ใช่ EURUSD interbank · ไม่ใช่คำแนะนำการลงทุน")
     except Exception as e:
         print("cvd chart fail", e)
     (DIST / "styles.css").write_text(CSS, encoding="utf-8")
